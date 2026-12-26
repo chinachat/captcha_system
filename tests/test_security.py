@@ -4,6 +4,7 @@
 测试会启动隔离的本地子进程和临时 SQLite 数据库，不会访问公网。
 """
 import concurrent.futures
+import gzip
 import http.client
 import json
 import os
@@ -686,6 +687,42 @@ class SecurityRegressionTests(unittest.TestCase):
                 archive_text = zf.read(rel).replace(b"\r\n", b"\n")
                 source_text = (plugin / rel.removeprefix("captcha-guard/")).read_bytes().replace(b"\r\n", b"\n")
                 self.assertEqual(archive_text, source_text, rel)
+
+    def test_homepage_cache_headers_revalidation_and_optimized_markup(self):
+        server = Server(self)
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=8)
+        conn.request("GET", "/", headers={"Accept-Encoding": "gzip", "Connection": "close"})
+        response = conn.getresponse()
+        body = response.read()
+        etag = response.getheader("ETag")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Encoding"), "gzip")
+        self.assertEqual(response.getheader("Vary"), "Accept-Encoding")
+        self.assertEqual(response.getheader("Cache-Control"), "no-cache")
+        self.assertIsNotNone(etag)
+        html = gzip.decompress(body).decode("utf-8")
+        self.assertLess(len(body), len(html.encode("utf-8")) // 3)
+        self.assertIn('name="description"', html)
+        self.assertIn('id="textDemoTitle"', html)
+        self.assertIn('onclick="copyDeploy(this)"', html)
+        self.assertIn("PASS_TOKEN_SECRET", html)
+        self.assertLess(html.index('localStorage.getItem("captcha-theme")'), html.index("<style>"))
+        self.assertIn("REDUCED_MOTION", html)
+        conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=8)
+        conn.request("GET", "/", headers={
+            "Accept-Encoding": "gzip",
+            "Connection": "close",
+            "If-None-Match": etag,
+        })
+        response = conn.getresponse()
+        revalidated = response.read()
+        self.assertEqual(response.status, 304)
+        self.assertEqual(revalidated, b"")
+        self.assertEqual(response.getheader("ETag"), etag)
+        self.assertEqual(response.getheader("Vary"), "Accept-Encoding")
+        conn.close()
 
 
 if __name__ == "__main__":

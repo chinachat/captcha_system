@@ -1,10 +1,11 @@
-# 动态验证码管理系统 v2.5.0
+# 动态验证码管理系统 v2.6.0
 
 纯 Python 实现的验证码服务（无第三方 Web 框架），支持滑动拼图、点选、文字三种验证方式，内置多用户体系、IP 限流、失败锁定与可选 Redis，配套 WordPress 接入插件。
 
 - **依赖**：Python 3.10+、Pillow、PyJWT（可选 redis）
 - **仓库**：https://github.com/chinachat/captcha_system
 - **安全修复记录**：[SECURITY_FIXES.md](SECURITY_FIXES.md)（v2.5.0 升级需重新登录并配套插件 v1.1.0+）
+- **v2.6.0 首页升级**：浅色编辑感 + Bento 信息结构、完整响应式布局、真实验证码在线体验、`ETag`/304 页面缓存
 
 ---
 

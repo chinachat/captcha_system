@@ -1,5 +1,6 @@
 """HTTP 请求处理"""
 import gzip
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -133,7 +134,8 @@ class CaptchaHandler(BaseHTTPRequestHandler):
     def _path(self):
         return urlparse(self.path).path.rstrip("/") or "/"
 
-    def _send(self, code=200, body=None, content_type="application/json", headers=None):
+    def _send(self, code=200, body=None, content_type="application/json", headers=None,
+              cacheable=False):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
         elif isinstance(body, str):
@@ -142,15 +144,35 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             body = b""
         # gzip 文本载荷（首页大 HTML 提速明显）；Accept-Encoding 不包含 gzip 时原样发送。
         enc = None
-        if body and content_type.startswith(("text/", "application/json", "application/javascript", "application/xml")):
+        compressible = bool(body and content_type.startswith(
+            ("text/", "application/json", "application/javascript", "application/xml")
+        ))
+        if compressible:
             if "gzip" in self.headers.get("Accept-Encoding", ""):
                 body = gzip.compress(body, 6)
                 enc = "gzip"
-        self.send_response(code)
-        self.send_header("Content-Type", content_type)
-        if enc:
-            self.send_header("Content-Encoding", enc)
-        self.send_header("Content-Length", str(len(body)))
+        etag = None
+        not_modified = False
+        if cacheable and code == 200:
+            etag = '"' + hashlib.sha256(body).hexdigest()[:24] + '"'
+            raw_tags = self.headers.get("If-None-Match", "")
+            tags = {tag.strip().removeprefix("W/") for tag in raw_tags.split(",") if tag.strip()}
+            not_modified = etag in tags or "*" in tags
+        status = 304 if not_modified else code
+        if not_modified:
+            body = b""
+        self.send_response(status)
+        if status != 304:
+            self.send_header("Content-Type", content_type)
+            if enc:
+                self.send_header("Content-Encoding", enc)
+            self.send_header("Content-Length", str(len(body)))
+        if compressible:
+            self.send_header("Vary", "Accept-Encoding")
+        if etag:
+            self.send_header("ETag", etag)
+        if cacheable:
+            self.send_header("Cache-Control", "no-cache")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
@@ -166,7 +188,8 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         if self.close_connection and not has_connection_header:
             self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.wfile.write(body)
 
     def _json_error(self, msg, code=400):
         self._send(code, {"ok": False, "msg": msg})
@@ -1438,7 +1461,7 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             # 页面注入受限的演示 Key（与业务 Key 隔离；页面源码可见但不展示）
             content = content.replace("{{API_KEY}}", get_demo_key())
             content = content.replace("{{DEMO_KEY}}", get_demo_key())
-        self._send(200, content, "text/html; charset=utf-8")
+        self._send(200, content, "text/html; charset=utf-8", cacheable=True)
 
     def _serve_guide(self):
         self._serve_template("guide.html")
