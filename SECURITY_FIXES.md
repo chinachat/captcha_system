@@ -3,7 +3,7 @@
 - **基线**：`05a0e913245bdca51dd874cf4fccfe23995a4835`
 - **修复分支**：`fix/security-audit`
 - **插件**：`wordpress/captcha-guard` v1.1.0（安装包 `captcha-guard-1.1.0.zip`）
-- **验证**：新增 `tests/test_security.py`，16 项回归测试全部通过；另执行 Python `compileall`、Node `--check`（SDK、插件 JS、后台内联脚本）与 ZIP/源码逐字节一致性检查。
+- **验证**：新增 `tests/test_security.py`，16 项回归测试全部通过；另执行 Python `compileall`、Node `--check`（SDK、插件 JS、后台内联脚本）与 ZIP/源码一致性检查（文本统一 LF 比较）。
 
 ## 修复对照
 
@@ -61,13 +61,13 @@ python -m unittest discover -s tests -v
 本次环境结果：
 
 ```text
-Ran 16 tests in 20.452s
+Ran 16 tests in 12.878s
 OK
 ```
 
 - `python -m compileall -q app.py captcha_app tests/test_security.py`：通过。
 - `node --check static/captcha-sdk.js`、两个 WordPress JS 文件、后台内联脚本：通过。
-- PHP 运行时在本机不可用，未执行 `php -l`；已按 WordPress PHP 7.4 语法人工复核，并在测试中校验插件安全契约、ZIP 与源码逐字节一致。
+- PHP 运行时在本机不可用，未执行 `php -l`；已按 WordPress PHP 7.4 语法人工复核，并在测试中校验插件安全契约、ZIP 与源码一致（统一 LF 换行后逐字节比较）。
 
 ## 上线前建议人工确认
 

@@ -682,7 +682,10 @@ class SecurityRegressionTests(unittest.TestCase):
             }
             self.assertEqual(names, expected)
             for rel in expected:
-                self.assertEqual(zf.read(rel), (plugin / rel.removeprefix("captcha-guard/")).read_bytes(), rel)
+                # Git 在 Windows/Linux 的工作区换行可能分别为 CRLF/LF；文本按 LF 统一后比较。
+                archive_text = zf.read(rel).replace(b"\r\n", b"\n")
+                source_text = (plugin / rel.removeprefix("captcha-guard/")).read_bytes().replace(b"\r\n", b"\n")
+                self.assertEqual(archive_text, source_text, rel)
 
 
 if __name__ == "__main__":
