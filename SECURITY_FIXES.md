@@ -75,3 +75,12 @@ OK
 2. 在测试环境用 WordPress 实际跑一遍本地验签与在线校验、评论、XML-RPC、2FA 和退出登录流程。
 3. 若使用 PostgreSQL，实际执行一次旧库升级与统计图表检查（本机仅 SQLite 动态回归）。
 4. 更新线上 `.env`：新增独立 `PASS_TOKEN_SECRET`，移除示例占位凭据后重启。
+
+## Dependabot 告警处置记录
+
+### 2026-12-27 — #60 / GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940
+
+- **依赖**：`Pillow`，`requirements.txt` 锁定 `13.0.0`；GitHub 告警范围为 `<= 13.0.0`，当前 PyPI 最新版本仍为 `13.0.0`，上游尚未发布修复版本（`first_patched_version` 为空）。
+- **漏洞条件**：对攻击者可影响的 mode-`I` 图像执行 `PIL.ImageMath` 的整数除法或取模，且除数为 `-1`、被除数为 `INT32_MIN`，可触发 SIGFPE/进程崩溃。
+- **实际可达性**：本服务不导入、不调用 `PIL.ImageMath`。所有 Pillow 使用仅限 `Image`、`ImageDraw`、`ImageFilter`、`ImageFont`（生成验证码、绘制、字体测量和 SMOOTH 滤镜），不会触发该代码路径。
+- **处置**：登记为“攻击代码路径未使用（not used）”风险接受；在 `tests/test_security.py` 增加回归守卫，告警范围未解除前若新增 `ImageMath` 用法将导致测试失败，强制先升级 Pillow 并重新审计。待 Pillow 发布修复版本后应升级并撤销风险接受。

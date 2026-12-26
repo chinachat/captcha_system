@@ -724,6 +724,23 @@ class SecurityRegressionTests(unittest.TestCase):
         self.assertEqual(response.getheader("Vary"), "Accept-Encoding")
         conn.close()
 
+    def test_pillow_imagemath_stays_unused_while_13_0_0_is_vulnerable(self):
+        """GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940 has no patched release yet.
+
+        captcha_system only draws generated captchas and performs basic image
+        filtering. If ImageMath integer division/modulo is ever introduced,
+        this guard forces a Pillow upgrade and a fresh review first.
+        """
+        requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+        match = re.search(r"^Pillow==(\d+)\.(\d+)\.(\d+)$", requirements, re.M)
+        self.assertIsNotNone(match)
+        version = tuple(int(part) for part in match.groups())
+        if version <= (13, 0, 0):
+            sources = [ROOT / "app.py"] + sorted((ROOT / "captcha_app").glob("*.py"))
+            for path in sources:
+                source = path.read_text(encoding="utf-8")
+                self.assertNotIn("imagemath", source.lower(), f"Pillow ImageMath use requires review: {path}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
