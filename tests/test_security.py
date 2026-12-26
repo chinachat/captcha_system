@@ -215,6 +215,15 @@ class SecurityRegressionTests(unittest.TestCase):
         )
         self.assertTrue(confirm["ok"])
         self.assertEqual(status, 200)
+        self.assertTrue(confirm.get("token"), "binding 2FA should keep the current session usable")
+        status, _, _ = server.req(
+            "GET", "/api/v1/admin/users", headers={"Authorization": "Bearer " + admin_jwt}
+        )
+        self.assertEqual(status, 401, "pre-binding session must be revoked")
+        status, _, _ = server.req(
+            "GET", "/api/v1/admin/users", headers={"Authorization": "Bearer " + confirm["token"]}
+        )
+        self.assertEqual(status, 200, "rotated session returned by binding must work")
         status, body, _ = server.login()
         self.assertTrue(body["need_2fa"])
         pre = body["pre_token"]
@@ -222,6 +231,7 @@ class SecurityRegressionTests(unittest.TestCase):
             "GET", "/api/v1/admin/users", headers={"Authorization": "Bearer " + pre}
         )
         self.assertEqual(status, 401)
+
         status, _, _ = server.req(
             "GET", "/api/v1/stats", headers={"Authorization": "Bearer " + pre}
         )
@@ -242,6 +252,16 @@ class SecurityRegressionTests(unittest.TestCase):
             {"pre_token": pre, "code": totp_code(secret)},
         )
         self.assertEqual(status, 401)
+
+    def test_admin_2fa_bind_panel_survives_stats_poll(self):
+        admin = (ROOT / "templates" / "admin.html").read_text(encoding="utf-8")
+        self.assertIn("const binding = !!twofaSetup;", admin)
+        self.assertIn('style.display = binding ? "block" : "none"', admin)
+        self.assertIn('style.display = enabled && !binding ? "block" : "none"', admin)
+        self.assertIn("function adoptRefreshedToken(json)", admin)
+        self.assertIn("adoptRefreshedToken(json);", admin)
+        self.assertNotIn('alert("二次验证已启用，请重新登录")', admin)
+        self.assertNotIn('alert("二次验证已关闭，请重新登录")', admin)
 
     def test_connection_test_token_is_not_business_pass(self):
         import jwt

@@ -265,6 +265,7 @@
           <div class="form-row" style="margin-top:8px">
             <input id="twofaConfirmCode" placeholder="6 位动态验证码" maxlength="6" autocomplete="off" style="max-width:180px">
             <button class="btn btn-sm" onclick="confirm2fa()">确认绑定</button>
+            <button class="btn btn-sm btn-gray" type="button" onclick="cancel2fa()">取消</button>
           </div>
         </div>
         <div id="twofaUnbind" style="display:none;margin-top:10px">
@@ -547,6 +548,7 @@ async function submit2fa() {
 }
 
 async function logout() {
+  twofaSetup = null;
   const token = adminToken;
   if (token) {
     try {
@@ -605,20 +607,30 @@ function refreshSecPanel() {
   if (!sec) return;
   sec.style.display = "block";
   const enabled = !!(window.__cg_stats && window.__cg_stats.twofa_enabled);
-  document.getElementById("twofaStatus").innerHTML = enabled
-    ? '<span class="pill pill-on">已启用</span> <span style="font-size:12px;color:var(--muted);margin-left:6px">' + esc(currentUser) + '</span>'
-    : '<span class="pill pill-off">未启用</span> <span style="font-size:12px;color:var(--muted);margin-left:6px">' + esc(currentUser) + '</span> ' +
-      '<button class="btn btn-sm" onclick="setup2fa()" style="margin-left:10px">绑定</button>';
-  document.getElementById("twofaBind").style.display = "none";
-  document.getElementById("twofaUnbind").style.display = enabled ? "block" : "none";
+  const binding = !!twofaSetup;
+  const userTag = '<span style="font-size:12px;color:var(--muted);margin-left:6px">' + esc(currentUser) + '</span>';
+  if (enabled) {
+    document.getElementById("twofaStatus").innerHTML =
+      '<span class="pill pill-on">已启用</span> ' + userTag;
+  } else if (binding) {
+    document.getElementById("twofaStatus").innerHTML =
+      '<span class="pill pill-off">绑定中</span> ' + userTag +
+      ' <span style="font-size:12px;color:var(--muted);margin-left:6px">二维码和密钥在完成验证前会保持显示</span>';
+  } else {
+    document.getElementById("twofaStatus").innerHTML =
+      '<span class="pill pill-off">未启用</span> ' + userTag +
+      ' <button class="btn btn-sm" onclick="setup2fa()" style="margin-left:10px">绑定</button>';
+  }
+  // 15 秒统计轮询会反复调用本函数，绑定中的二维码/验证码输入框不能被隐藏。
+  document.getElementById("twofaBind").style.display = binding ? "block" : "none";
+  document.getElementById("twofaUnbind").style.display = enabled && !binding ? "block" : "none";
 }
 async function setup2fa() {
   try {
     const json = await api("/api/v1/admin/2fa/setup", { method: "POST", body: "{}" });
     if (!json.ok) { alert(json.msg || "操作失败"); return; }
     twofaSetup = json.data;
-    document.getElementById("twofaBind").style.display = "block";
-    document.getElementById("twofaUnbind").style.display = "none";
+    refreshSecPanel();
     const qrImg = document.getElementById("twofaQr");
     if (twofaSetup.qr) {
       qrImg.src = twofaSetup.qr;  // 服务端已返回完整 data URI（data:image/png;base64,...）
@@ -631,6 +643,17 @@ async function setup2fa() {
     document.getElementById("twofaConfirmCode").value = "";
   } catch (e) { alert("请求失败：" + e.message); }
 }
+function cancel2fa() {
+  twofaSetup = null;
+  const code = document.getElementById("twofaConfirmCode");
+  if (code) code.value = "";
+  refreshSecPanel();
+}
+function adoptRefreshedToken(json) {
+  if (!json || !json.token) return;
+  adminToken = json.token;
+  try { localStorage.setItem("admin_token", adminToken); } catch (e) {}
+}
 async function confirm2fa() {
   const code = document.getElementById("twofaConfirmCode").value.trim();
   if (!code || !twofaSetup) return;
@@ -639,7 +662,14 @@ async function confirm2fa() {
       method: "POST",
       body: JSON.stringify({ secret: twofaSetup.secret, code })
     });
-    if (json.ok) { alert("二次验证已启用，请重新登录"); twofaSetup = null; logout(); }
+    if (json.ok) {
+      adoptRefreshedToken(json);
+      twofaSetup = null;
+      if (window.__cg_stats) window.__cg_stats.twofa_enabled = true;
+      refreshSecPanel();
+      alert("二次验证已启用");
+      loadStats();
+    }
     else alert(json.msg || "绑定失败");
   } catch (e) { alert("请求失败：" + e.message); }
 }
@@ -648,7 +678,13 @@ async function disable2fa() {
   if (!code) return;
   try {
     const json = await api("/api/v1/admin/2fa", { method: "DELETE", body: JSON.stringify({ code }) });
-    if (json.ok) { alert("二次验证已关闭，请重新登录"); logout(); }
+    if (json.ok) {
+      adoptRefreshedToken(json);
+      if (window.__cg_stats) window.__cg_stats.twofa_enabled = false;
+      refreshSecPanel();
+      alert("二次验证已关闭");
+      loadStats();
+    }
     else alert(json.msg || "操作失败");
   } catch (e) { alert("请求失败：" + e.message); }
 }

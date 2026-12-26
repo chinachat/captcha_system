@@ -1267,7 +1267,14 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             self._json_error("验证码不正确，请重试", 400)
             return
         twofa.set_secret(account, secret)
-        self._send(200, {"ok": True, "msg": "二次验证已启用"})
+        # 2FA 变更会递增会话版本并吊销旧令牌；同时签发新令牌，避免当前页面被迫退出。
+        token = self._issue_session_token(account, auth.get("role"), auth.get("group_id"))
+        payload = {"ok": True, "msg": "二次验证已启用"}
+        headers = None
+        if token:
+            payload["token"] = token
+            headers = {"Set-Cookie": self._session_cookie(token)}
+        self._send(200, payload, headers=headers)
 
     def _api_2fa_disable(self):
         """解绑当前账号二次验证（需当前 TOTP 码，防会话劫持后直接关闭）。"""
@@ -1286,7 +1293,13 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             self._json_error("验证码不正确", 400)
             return
         twofa.clear_secret(account)
-        self._send(200, {"ok": True, "msg": "二次验证已关闭"})
+        token = self._issue_session_token(account, auth.get("role"), auth.get("group_id"))
+        payload = {"ok": True, "msg": "二次验证已关闭"}
+        headers = None
+        if token:
+            payload["token"] = token
+            headers = {"Set-Cookie": self._session_cookie(token)}
+        self._send(200, payload, headers=headers)
 
     def _check_login_captcha(self, body):
         """校验登录验证码：返回 True 或 HTTP 状态码。"""
@@ -1305,16 +1318,19 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         return True if ok else 400
 
     def _send_login_ok(self, token, user, role):
-        cookie = f"admin_token={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={config.JWT_EXPIRE_HOURS*3600}"
-        if self._cookie_secure():
-            cookie += "; Secure"
         self._send(200, {
             "ok": True,
             "token": token,
             "user": user,
             "role": role,
             "msg": "登录成功",
-        }, headers={"Set-Cookie": cookie})
+        }, headers={"Set-Cookie": self._session_cookie(token)})
+
+    def _session_cookie(self, token):
+        cookie = f"admin_token={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={config.JWT_EXPIRE_HOURS*3600}"
+        if self._cookie_secure():
+            cookie += "; Secure"
+        return cookie
 
     def _cookie_secure(self):
         proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
