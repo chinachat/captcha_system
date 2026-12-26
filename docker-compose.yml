@@ -16,6 +16,7 @@ services:
       # 以下凭据从 .env 读取（.env 不入库，修改后 docker compose up -d 生效）。
       # 未设置或为空时 compose 直接报错退出（fail-fast），防止空凭据/默认凭据上线
       - SECRET_KEY=${SECRET_KEY:?SECRET_KEY 未设置：请先 cp .env.example .env 并填写强随机值}
+      - PASS_TOKEN_SECRET=${PASS_TOKEN_SECRET:?PASS_TOKEN_SECRET 未设置：请单独生成强随机值，不能与 SECRET_KEY 相同}
       - ADMIN_USER=${ADMIN_USER:-admin}
       - ADMIN_PASS=${ADMIN_PASS:?ADMIN_PASS 未设置：请先在 .env 中填写}
       - DEFAULT_API_KEY=${DEFAULT_API_KEY:?DEFAULT_API_KEY 未设置：请先在 .env 中填写}

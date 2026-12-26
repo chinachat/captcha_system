@@ -18,23 +18,57 @@ class CaptchaHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     # 最大并发连接数（信号量覆盖整个连接生命周期，超限直接关闭新连接，防连接洪水耗尽线程/句柄）
     _slots = threading.BoundedSemaphore(config.MAX_CONCURRENT)
+    _peer_slots_lock = threading.Lock()
+    _peer_connections = {}
+
+    def _reject(self, request, client_address, reason):
+        try:
+            request.close()
+        except OSError:
+            pass
+        print(f"[WARN] {reason}，拒绝 {client_address}")
 
     def process_request(self, request, client_address):
+        peer = client_address[0]
         if not self._slots.acquire(blocking=False):
-            try:
-                request.close()
-            except OSError:
-                pass
-            print(f"[WARN] 并发连接超限({config.MAX_CONCURRENT})，拒绝 {client_address}")
+            self._reject(request, client_address, f"并发连接超限({config.MAX_CONCURRENT})")
             return
-        t = threading.Thread(target=self._request_thread, args=(request, client_address))
-        t.daemon = True
-        t.start()
+        over_peer_limit = False
+        with self._peer_slots_lock:
+            current = self._peer_connections.get(peer, 0)
+            if config.MAX_CONCURRENT_PER_IP > 0 and current >= config.MAX_CONCURRENT_PER_IP:
+                over_peer_limit = True
+            else:
+                self._peer_connections[peer] = current + 1
+        if over_peer_limit:
+            self._slots.release()
+            self._reject(request, client_address, f"单来源并发连接超限({config.MAX_CONCURRENT_PER_IP})")
+            return
+        try:
+            t = threading.Thread(target=self._request_thread, args=(request, client_address))
+            t.daemon = True
+            t.start()
+        except Exception:
+            with self._peer_slots_lock:
+                self._release_peer(peer)
+            self._slots.release()
+            self._reject(request, client_address, "连接线程创建失败")
+            raise
+
+    def _release_peer(self, peer):
+        count = self._peer_connections.get(peer, 0) - 1
+        if count > 0:
+            self._peer_connections[peer] = count
+        else:
+            self._peer_connections.pop(peer, None)
 
     def _request_thread(self, request, client_address):
+        peer = client_address[0]
         try:
             self.process_request_thread(request, client_address)
         finally:
+            with self._peer_slots_lock:
+                self._release_peer(peer)
             self._slots.release()
 
 
@@ -51,13 +85,13 @@ def main():
     config.validate_config()
     init_db()
     ensure_default_group()
-    ensure_demo_key()  # 演示页专用 Key：每次启动轮换（防被长期恶意调用）
+    ensure_demo_key()  # 演示页专用 Key：持久化并由多实例共享，禁用/删除后重建
     get_redis()
     t = threading.Thread(target=run_cleanup_loop, daemon=True)
     t.start()
     server = CaptchaHTTPServer((config.HOST, config.PORT), CaptchaHandler)
     print("=" * 56)
-    print("  动态验证码管理系统 v2.1（模块化）已启动")
+    print(f"  动态验证码管理系统 v{config.APP_VERSION}（模块化）已启动")
     print(f"  演示页面:  http://127.0.0.1:{config.PORT}/")
     print(f"  管理后台:  http://127.0.0.1:{config.PORT}/admin")
     print(f"  API 文档:  http://127.0.0.1:{config.PORT}/api/v1/docs")

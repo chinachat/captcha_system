@@ -63,6 +63,7 @@ def get_token(token_id):
 
 
 def mark_used(token_id):
+    """原子占用一次性验证码：只有首个把 used 从 0 置为 1 的请求返回 True。"""
     r = get_redis()
     if r:
         try:
@@ -71,24 +72,32 @@ def mark_used(token_id):
             local raw = redis.call('get', key)
             if not raw then return 0 end
             local ttl = redis.call('ttl', key)
-            if ttl <= 0 then return 1 end
+            if ttl <= 0 then return 0 end
             local data = cjson.decode(raw)
+            if data['used'] == 1 then return 0 end
             data['used'] = 1
             redis.call('setex', key, ttl, cjson.encode(data))
             return 1
             """
             result = r.eval(lua, 1, f"captcha:{token_id}")
             if result == 1:
-                return
+                return True
+            if result == 0:
+                return False
         except Exception:
             pass
 
     conn = get_db()
     try:
-        conn.execute("UPDATE captcha_tokens SET used = 1 WHERE id = ?", (token_id,))
+        cur = conn.execute(
+            "UPDATE captcha_tokens SET used = 1 WHERE id = ? AND used = 0",
+            (token_id,),
+        )
         conn.commit()
+        return cur.rowcount > 0
     except Exception as e:
         print("[WARN] mark_used failed:", e)
+        return False
 
 
 def log_attempt(token_id, ctype, success, detail, ip="", ua="", api_key=""):
@@ -111,7 +120,9 @@ def consume_pass_jti(jti: str, ttl: int = 120) -> bool:
     Redis 模式用 SET NX EX；SQLite/PostgreSQL 用 ON CONFLICT DO NOTHING。
     """
     if not jti:
-        return True
+        return False
+    ttl = max(1, int(ttl))
+    t = now()
     r = get_redis()
     if r:
         try:
@@ -124,13 +135,46 @@ def consume_pass_jti(jti: str, ttl: int = 120) -> bool:
     conn = get_db()
     try:
         cur = conn.execute(
-            "INSERT INTO captcha_passes (jti, created_at) VALUES (?, ?) ON CONFLICT (jti) DO NOTHING",
-            (jti, now()),
+            "INSERT INTO captcha_passes (jti, created_at, expires_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (jti) DO NOTHING",
+            (jti, t, t + ttl),
         )
         return cur.rowcount > 0
     except Exception as e:
         print("[WARN] consume_pass_jti failed:", e)
-        # 数据库异常时保守放行（不阻断业务），由签名与过期兜底
+        # 无法原子登记时按已消费处理，避免故障期间重复使用一次性凭证
+        return False
+
+
+def revoke_jti(jti: str, expires_at: float) -> bool:
+    """把会话 jti 加入吊销表，直到其原始过期时间。"""
+    if not jti:
+        return False
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO revoked_tokens (jti, expires_at) VALUES (?, ?) "
+            "ON CONFLICT (jti) DO NOTHING",
+            (jti, float(expires_at)),
+        )
+        conn.commit()
+        return True
+    except Exception as e:
+        print("[WARN] revoke_jti failed:", e)
+        return False
+
+
+def is_jti_revoked(jti: str) -> bool:
+    if not jti:
+        return True
+    try:
+        row = get_db().execute(
+            "SELECT 1 FROM revoked_tokens WHERE jti = ? AND expires_at > ?",
+            (jti, now()),
+        ).fetchone()
+        return row is not None
+    except Exception as e:
+        print("[WARN] is_jti_revoked failed:", e)
         return True
 
 
@@ -139,5 +183,6 @@ def cleanup_expired():
     conn = get_db()
     conn.execute("DELETE FROM captcha_tokens WHERE expires_at < ? OR used = 1", (t - 3600,))
     conn.execute("DELETE FROM captcha_logs WHERE created_at < ?", (t - 7 * 86400,))
-    conn.execute("DELETE FROM captcha_passes WHERE created_at < ?", (t - 7 * 86400,))
+    conn.execute("DELETE FROM captcha_passes WHERE expires_at < ?", (t,))
+    conn.execute("DELETE FROM revoked_tokens WHERE expires_at < ?", (t,))
     conn.commit()

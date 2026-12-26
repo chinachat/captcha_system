@@ -1,5 +1,7 @@
 # 代码审查与安全评估报告 — Captcha Guard WordPress 插件 v1.0.1
 
+> **历史文档（已过时）**：以下内容对应 v1.0.1。v1.1.0 已改为数据库唯一键原子消费 jti、校验 `purpose/aud/type` 白名单并覆盖 XML-RPC 评论，详见本目录 `README.md` 与仓库根目录 `SECURITY_FIXES.md`。
+
 - **审查对象**: `wordpress/captcha-guard/`（对接 captcha_system 验证码服务的 WP 插件）
 - **审查日期**: 2026-08-03
 - **环境**: WordPress 5.8+ / PHP 7.4+，PHP 8.2.33 语法校验通过

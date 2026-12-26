@@ -1,5 +1,7 @@
 # 代码审查与安全评估报告 — captcha_system v2.1
 
+> **历史文档（已过时）**：以下内容记录的是 v2.1 时期的状态与当时整改。后续版本的复核与修复请以仓库根目录 `SECURITY_FIXES.md` 和当前代码为准；文中“已修复”不代表后续新增功能不存在新问题。
+
 - **仓库**: https://github.com/chinachat/captcha_system
 - **审查日期**: 2026-08-03
 - **技术栈**: Python 3.10+ / `http.server` / Pillow / PyJWT / SQLite（可选 Redis）

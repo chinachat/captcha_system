@@ -1,9 +1,10 @@
-# 动态验证码管理系统 v2.4.2
+# 动态验证码管理系统 v2.5.0
 
 纯 Python 实现的验证码服务（无第三方 Web 框架），支持滑动拼图、点选、文字三种验证方式，内置多用户体系、IP 限流、失败锁定与可选 Redis，配套 WordPress 接入插件。
 
 - **依赖**：Python 3.10+、Pillow、PyJWT（可选 redis）
 - **仓库**：https://github.com/chinachat/captcha_system
+- **安全修复记录**：[SECURITY_FIXES.md](SECURITY_FIXES.md)（v2.5.0 升级需重新登录并配套插件 v1.1.0+）
 
 ---
 
@@ -14,8 +15,8 @@
 - **二次验证（TOTP）**：登录两步验证（动态验证码），管理员/普通用户均可绑定，管理员可重置用户 2FA
 - **登录验证码**：后台登录默认需图片验证码（防暴力破解）
 - **多 API Key 管理**：每 Key 连接配置一键复制、按 Key 使用统计、编辑/禁用/删除
-- **演示页 Key 隔离**：demo/文档页使用自动轮换的受限演示 Key，业务 Key 不在页面泄露
-- **安全**：IP 限流（按 action 独立配额）、失败锁定、pass_token 一次性校验、JWT 固定算法
+- **演示页 Key 隔离**：demo/文档页使用持久化、受限流保护的演示 Key，业务 Key 不在页面泄露
+- **安全**：IP 限流（按 action 独立配额）、失败锁定、pass_token 一次性校验、JWT 固定算法、会话/预令牌/业务令牌用途隔离、会话吊销、原子配额与一次性消费
 - **高可用**：可选 Redis（Token 自动过期 + 多实例共享限流）；**可选 PostgreSQL 存储**（默认 SQLite，设置 `DATABASE_URL` 即切换）；线程化服务器 + 连接上限 + 请求体上限 + **HTTP/1.1 keep-alive**（复用连接，前端响应更快）
 - **构建友好**：自动选择国内/国际镜像源（基础镜像 + apt + pip）
 - **WordPress 插件**：后台选验证方式，保护登录/注册/评论/找回密码
@@ -62,6 +63,7 @@ pip install -r requirements.txt
 
 # 设置生产凭据（ENV=production 下默认凭据会拒绝启动）
 export SECRET_KEY=$(openssl rand -hex 32)
+export PASS_TOKEN_SECRET=$(openssl rand -hex 32)
 export ADMIN_PASS='强密码'
 export DEFAULT_API_KEY='业务用的 Key'
 
@@ -89,9 +91,9 @@ curl -O https://raw.githubusercontent.com/chinachat/captcha_system/main/.env.exa
 
 # ② 配置生产凭据
 cp .env.example .env
-# 编辑 .env 填入 SECRET_KEY / ADMIN_PASS / DEFAULT_API_KEY
-# 生成密钥：openssl rand -hex 32
-# （凭据缺失或为空时 compose 直接报错，防止空凭据上线）
+# 编辑 .env 填入 SECRET_KEY / PASS_TOKEN_SECRET / ADMIN_PASS / DEFAULT_API_KEY
+# SECRET_KEY 与 PASS_TOKEN_SECRET 分别用 openssl rand -hex 32 生成且必须不同
+# （凭据缺失、为空、示例占位符、长度不足或两把密钥相同会被 compose/启动校验拒绝）
 
 # ③ 启动（自动拉取镜像）
 docker compose up -d captcha
@@ -135,7 +137,9 @@ docker compose pull && docker compose up -d
 
 ## 环境变量
 
-> 生产环境设置 `ENV=production` 后，`SECRET_KEY` / `ADMIN_PASS` / `DEFAULT_API_KEY` 为默认值将拒绝启动（fail-fast）。
+> 生产环境设置 `ENV=production` 后，弱/默认凭据、示例占位符、过短密钥、未单独设置 `PASS_TOKEN_SECRET` 或它等于 `SECRET_KEY` 时会拒绝启动（fail-fast）。
+
+> v2.5.0 升级提示：JWT 新增并强制校验 `purpose` / `aud`，旧版本签发的登录令牌和 pass_token 会失效，需要重新登录并使用配套的 WordPress 插件 v1.1.0+；生产部署必须新增独立的 `PASS_TOKEN_SECRET`。
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
@@ -143,14 +147,15 @@ docker compose pull && docker compose up -d
 | `ENV` | `development` | `production` 启用凭据 fail-fast 校验 |
 | `ALLOW_INSECURE_DEFAULTS` | 空 | 生产环境也允许默认凭据（仅调试） |
 | `SECRET_KEY` | 随机（不持久） | JWT 签名密钥，生产必须显式设置并固定 |
-| `PASS_TOKEN_SECRET` | 回退 `SECRET_KEY` | 业务 pass_token 独立签发密钥（减小扩散面） |
+| `PASS_TOKEN_SECRET` | 仅开发回退 `SECRET_KEY` | 业务 pass_token 独立签发密钥；生产必须显式设置、至少 32 字符且不得与 `SECRET_KEY` 相同 |
 | `ADMIN_USER` / `ADMIN_PASS` | `admin` / `admin123` | 内置管理员凭据 |
 | `DEFAULT_API_KEY` | `demo-api-key-captcha-2026` | 默认 API Key |
 | `CAPTCHA_EXPIRE` | `120` | 验证码有效秒数 |
 | `PASS_TOKEN_EXPIRE` | `60` | pass_token（JWT）有效秒数 |
 | `MAX_BODY_BYTES` | `65536` | 请求体上限（防内存耗尽） |
-| `REQUEST_TIMEOUT` | `15` | 单连接读取超时（秒） |
+| `REQUEST_TIMEOUT` | `15` | 单连接读取空闲超时，同时也是请求行/请求头与请求体读取的绝对时限（秒） |
 | `MAX_CONCURRENT` | `64` | 最大并发连接（超限拒绝新连接） |
+| `MAX_CONCURRENT_PER_IP` | `16` | 单个来源地址最大并发连接（0 关闭该限制；反向代理场景共享代理地址） |
 | `DB_PATH` | `/tmp/captcha_system.db` | SQLite 路径（Docker 用 `/data/captcha.db`） |
 | `REDIS_URL` | 空 | 如 `redis://127.0.0.1:6379/0` |
 | `DATABASE_URL` | 空 | PostgreSQL 连接串（如 `postgresql://user:pass@host:5432/dbname`）；为空使用 SQLite |
@@ -194,6 +199,7 @@ POST /api/v1/captcha/text/generate       POST /api/v1/captcha/text/verify
 POST /api/v1/captcha/test
 ```
 校验 API Key 后用服务端密钥签发测试 pass_token，返回 `server_secret_explicit`（是否显式配置 PASS_TOKEN_SECRET）。接入方可反向验证密钥一致性（插件"测试连接"按钮即用此接口）。
+测试令牌的用途为 `connection_test`、`captcha` 为 `test_only`，不满足业务校验，不能用于登录/评论等验证。
 
 ### 在线校验（v2.4.1+）
 
@@ -202,6 +208,7 @@ POST /api/v1/captcha/validate
 { "pass_token": "eyJ..." }
 ```
 服务端验签 + 一次性消费（jti 独立记录）。供未配置密钥的接入方（如普通用户的 WordPress 插件）使用。
+仅接受 `purpose=captcha_pass`、`aud=captcha-system-pass`、`type∈{slider,click,text}`、`captcha=passed` 的令牌，并原子消费 jti。
 
 ### 管理接口
 
@@ -229,7 +236,7 @@ POST /api/v1/captcha/validate
 
 ## WordPress 插件接入
 
-仓库内置 `wordpress/captcha-guard/`（安装包 `captcha-guard-1.0.10.zip`）：后台选择验证方式，保护登录/注册/评论/找回密码表单。
+仓库内置 `wordpress/captcha-guard/`（安装包 `captcha-guard-1.1.0.zip`）：后台选择验证方式，保护登录/注册/评论/找回密码表单。
 
 **配置**：
 1. 服务端后台 → API Key 卡片 → "复制插件配置"（服务地址 / API Key / PASS_TOKEN_SECRET）
@@ -263,14 +270,14 @@ POST /api/v1/captcha/validate
 ## 生产建议
 
 1. `ENV=production` + 凭据写入 `.env`，`SECRET_KEY` 用 `openssl rand -hex 32` 生成并固定
-2. 建议单独设置 `PASS_TOKEN_SECRET`，缩小业务侧密钥扩散面
+2. 必须单独设置 `PASS_TOKEN_SECRET`（生产 fail-fast 会检查），缩小业务侧密钥扩散面
 3. 启用 Redis 实现多实例共享 Token 与限流
-4. 前置 Nginx/Caddy 做 HTTPS 与连接级限流；配置 `TRUSTED_PROXIES` 后才信任 `X-Forwarded-For`
+4. 前置 Nginx/Caddy 做 HTTPS 与连接级限流；配置 `TRUSTED_PROXIES` 后服务端从 XFF 右侧起跳过可信代理取真实来源，代理应继续使用标准追加方式（如 `$proxy_add_x_forwarded_for`）
 5. 确认 `DB_PATH` 持久化（Docker 卷 `/data`），避免重启丢失 Key/用户
 6. 业务方校验 pass_token：本地验签需保管密钥；无密钥场景使用在线校验接口
 7. 普通用户按组分配配额；删除离职用户会级联删除其 Key
 8. 中文字体：Docker 镜像已内置 Noto CJK；裸机安装 `fonts-noto-cjk` 或放入 `fonts/`
-9. 多个 WordPress 站共用同一验证码服务时，插件 `PASS_TOKEN_SECRET` 建议留空使用**在线校验模式**（服务端原子消费 jti）；本地验签模式的 jti 一次性消费按站点独立记录，共用密钥时 pass_token 存在 60 秒窗口内跨站重放的可能
+9. 多个 WordPress 站共用同一验证码服务时，插件 `PASS_TOKEN_SECRET` 建议留空使用**在线校验模式**（服务端原子消费 jti）；插件 v1.1.0 的本地验签已改为数据库唯一键原子消费 pass_token 用途/受众白名单，但跨站共享同一令牌仍应优先选择在线校验
 
 ---
 
@@ -289,7 +296,7 @@ POST /api/v1/captcha/validate
 服务端数据库无该 Key（数据库被重置或 Key 被禁用）。后台重新创建 Key 并复制配置；确认 `DB_PATH` 持久化。
 
 **Q: 演示页/文档页的 Key 是什么？会被滥用吗？**
-演示页与文档页使用独立的 `cg-demo-*` 受限 Key：不在页面展示、每次服务重启自动轮换、后台可禁用，并受全局限流（`DEMO_KEY_RATE`，默认 100 次/分钟、所有 IP 合计）保护，换 IP 也无法绕过。业务 Key 不会出现在页面源码中。
+演示页与文档页使用独立的 `cg-demo-*` 受限 Key：不在页面展示、多实例共享、禁用/删除后自动重建，并受全局限流（`DEMO_KEY_RATE`，默认 100 次/分钟、所有 IP 合计）保护，换 IP 也无法绕过。业务 Key 不会出现在页面源码中。
 
 **Q: TRUSTED_PROXIES 在 .env 里不生效？**
 Docker 部署时该变量由 compose 注入（`TRUSTED_PROXIES=${TRUSTED_PROXIES:-}`），请确认：① compose 已更新到最新；② `.env` 中已配置；③ `docker compose up -d` 重启过容器（无需重建镜像）。

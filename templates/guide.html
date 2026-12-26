@@ -171,7 +171,7 @@
     <div class="main">
       <div class="section" id="intro">
         <h2>简介</h2>
-        <p><strong>动态验证码管理系统 v2.4.2</strong> — 纯 Python 实现的验证码服务（无第三方 Web 框架），提供滑动拼图、点选、文字三种验证码，内置 IP 限流、失败锁定、多用户体系与可选 Redis，配套 WordPress 接入插件。</p>
+        <p><strong>动态验证码管理系统 v2.5.0</strong> — 纯 Python 实现的验证码服务（无第三方 Web 框架），提供滑动拼图、点选、文字三种验证码，内置 IP 限流、失败锁定、多用户体系与可选 Redis，配套 WordPress 接入插件。</p>
         <h3>功能总览</h3>
         <ul>
           <li>滑动拼图（轨迹/时序行为校验）、点选（按序点击）、文字（兼容旧接口）三种验证方式</li>
@@ -179,7 +179,7 @@
           <li><strong>二次验证（TOTP）</strong>：登录两步验证，绑定支持<strong>二维码扫码</strong>（Google/Microsoft Authenticator 等），管理员可重置用户 2FA</li>
           <li><strong>登录验证码</strong>：后台登录默认需图片验证码（防暴力破解）</li>
           <li>多 API Key 管理、每 Key 连接配置一键复制、按 Key 使用统计</li>
-          <li><strong>演示页 Key 隔离</strong>：demo/文档页使用自动轮换的受限演示 Key，业务 Key 不泄露</li>
+          <li><strong>演示页 Key 隔离</strong>：demo/文档页使用持久化、受限流的演示 Key，业务 Key 不泄露</li>
           <li>IP 限流（按 action 独立配额）、失败锁定、pass_token 一次性校验</li>
           <li>可选 Redis（Token 自动过期 + 多实例共享限流）；<strong>可选 PostgreSQL 存储</strong>（设置 <code>DATABASE_URL</code> 即切换，默认 SQLite）；<strong>HTTP/1.1 keep-alive</strong>（复用连接，前端响应更快）</li>
           <li>构建自动选择国内/国际镜像源（基础镜像 + apt + pip）</li>
@@ -197,12 +197,13 @@ pip install -r requirements.txt
 
 # 2. 设置生产凭据（ENV=production 下默认凭据会拒绝启动）
 export SECRET_KEY=$(openssl rand -hex 32)
+export PASS_TOKEN_SECRET=$(openssl rand -hex 32)
 export ADMIN_PASS='强密码'
 export DEFAULT_API_KEY='业务用的 Key'
 
 # 3. 启动
 python3 app.py</code></pre>
-        <p>默认监听 <code>0.0.0.0:8080</code>。生产环境请固定 <code>SECRET_KEY</code>（重启后 JWT 不会失效）。</p>
+        <p>默认监听 <code>0.0.0.0:8080</code>。生产环境请分别固定且独立设置 <code>SECRET_KEY</code> 与 <code>PASS_TOKEN_SECRET</code>。</p>
 
         <h3>Docker 部署（直接拉取镜像，无需本地构建）</h3>
         <pre class="code"><code># ① 拉取编排文件与配置模板（无需 clone 仓库）
@@ -211,7 +212,7 @@ curl -O https://raw.githubusercontent.com/chinachat/captcha_system/main/.env.exa
 
 # ② 配置生产凭据（.env 不入库）
 cp .env.example .env
-# 编辑 .env 填入 SECRET_KEY / ADMIN_PASS / DEFAULT_API_KEY（可用 openssl rand -hex 32 生成）
+# 编辑 .env 填入 SECRET_KEY / PASS_TOKEN_SECRET / ADMIN_PASS / DEFAULT_API_KEY（两把密钥分别用 openssl rand -hex 32 生成）
 
 # ③ 启动（自动拉取 ghcr.io/chinachat/captcha_system，多架构 amd64/arm64）
 docker compose up -d captcha
@@ -235,12 +236,12 @@ docker compose logs -f captcha
           </tbody>
         </table></div>
 
-        <blockquote>默认管理员：<code>admin</code> / 密码取 <code>ADMIN_PASS</code> 环境变量（默认 <code>admin123</code>，生产必须修改）。普通用户由管理员在后台"用户管理"创建，或在后台「系统设置」<strong>开启开放注册</strong>后由用户自助注册。</blockquote>
+        <blockquote>内置管理员：<code>admin</code> / 密码取 <code>ADMIN_PASS</code> 环境变量（<code>admin123</code> 仅用于本地开发；生产环境默认/占位/弱密码会被 fail-fast 拒绝）。普通用户由管理员在后台"用户管理"创建，或在后台「系统设置」<strong>开启开放注册</strong>后由用户自助注册。</blockquote>
       </div>
 
       <div class="section" id="环境变量">
         <h2>环境变量</h2>
-        <p><strong>安全提示</strong>：设置 <code>ENV=production</code> 后，若 <code>SECRET_KEY</code> / <code>ADMIN_PASS</code> / <code>DEFAULT_API_KEY</code> 仍为默认值，应用将拒绝启动（fail-fast）。Docker 部署建议全部写入 <code>.env</code>。</p>
+        <p><strong>安全提示</strong>：设置 <code>ENV=production</code> 后，默认/占位/过短凭据、未独立设置 <code>PASS_TOKEN_SECRET</code> 或它等于 <code>SECRET_KEY</code> 时，应用将拒绝启动（fail-fast）。Docker 部署请写入 <code>.env</code> 并填写全部必填项。</p>
         <div class="table-wrap"><table>
           <thead><tr><th>变量</th><th>默认值</th><th>说明</th></tr></thead>
           <tbody>
@@ -248,14 +249,15 @@ docker compose logs -f captcha
             <tr><td><code>ENV</code></td><td><code>development</code></td><td><code>production</code> 启用默认凭据 fail-fast 校验</td></tr>
             <tr><td><code>ALLOW_INSECURE_DEFAULTS</code></td><td>空</td><td>生产环境也允许默认凭据（仅调试）</td></tr>
             <tr><td><code>SECRET_KEY</code></td><td>随机（不持久）</td><td>JWT 签名密钥，生产必须显式设置并固定</td></tr>
-            <tr><td><code>PASS_TOKEN_SECRET</code></td><td>回退 <code>SECRET_KEY</code></td><td>业务 pass_token 独立签发密钥（减小扩散面）</td></tr>
+            <tr><td><code>PASS_TOKEN_SECRET</code></td><td>仅开发回退 <code>SECRET_KEY</code></td><td>业务 pass_token 独立签发密钥；生产必须显式设置、至少 32 字符且不同于 <code>SECRET_KEY</code></td></tr>
             <tr><td><code>ADMIN_USER</code> / <code>ADMIN_PASS</code></td><td><code>admin</code> / <code>admin123</code></td><td>内置管理员凭据</td></tr>
             <tr><td><code>DEFAULT_API_KEY</code></td><td><code>demo-api-key-captcha-2026</code></td><td>默认 API Key</td></tr>
             <tr><td><code>CAPTCHA_EXPIRE</code></td><td><code>120</code></td><td>验证码有效秒数</td></tr>
             <tr><td><code>PASS_TOKEN_EXPIRE</code></td><td><code>60</code></td><td>pass_token（JWT）有效秒数</td></tr>
             <tr><td><code>MAX_BODY_BYTES</code></td><td><code>65536</code></td><td>请求体上限（防内存耗尽）</td></tr>
-            <tr><td><code>REQUEST_TIMEOUT</code></td><td><code>15</code></td><td>单连接读取超时（秒）</td></tr>
+            <tr><td><code>REQUEST_TIMEOUT</code></td><td><code>15</code></td><td>单连接读取空闲超时，也是请求头/请求体绝对读取时限（秒）</td></tr>
             <tr><td><code>MAX_CONCURRENT</code></td><td><code>64</code></td><td>最大并发连接（超限拒绝新连接）</td></tr>
+            <tr><td><code>MAX_CONCURRENT_PER_IP</code></td><td><code>16</code></td><td>单来源最大并发连接（0 关闭限制；反向代理场景共享代理地址）</td></tr>
             <tr><td><code>DB_PATH</code></td><td><code>/tmp/captcha_system.db</code></td><td>SQLite 路径（Docker 用 <code>/data/captcha.db</code>）</td></tr>
             <tr><td><code>DATABASE_URL</code></td><td>空</td><td>PostgreSQL 连接串（如 <code>postgresql://user:pass@host:5432/dbname</code>）；为空使用 SQLite</td></tr>
             <tr><td><code>REDIS_URL</code></td><td>空</td><td>如 <code>redis://127.0.0.1:6379/0</code></td></tr>
@@ -332,7 +334,7 @@ Authorization: Bearer &lt;your-api-key&gt;</code></pre>
         <pre class="code"><code>POST /api/v1/captcha/validate
 X-API-Key: &lt;自己的 Key&gt;
 { "pass_token": "eyJhbGciOiJIUzI1NiIs..." }</code></pre>
-        <p>服务端验签（用 PASS_TOKEN_SECRET）+ 一次性消费（jti 独立记录）。伪造 token / 重复使用均被拒绝。</p>
+        <p>服务端验签（用 PASS_TOKEN_SECRET）+ 一次性消费（jti 独立记录）。只接受 <code>purpose=captcha_pass</code>、<code>aud=captcha-system-pass</code>、合法题型且 <code>captcha=passed</code> 的令牌；测试/管理令牌不可用。</p>
       </div>
 
       <div class="section" id="api">
@@ -366,6 +368,7 @@ POST /api/v1/captcha/text/verify        # body: {"token","code"}</code></pre>
         <h3>连接测试（v2.2.0+）</h3>
         <pre class="code"><code>POST /api/v1/captcha/test
 → data.pass_token 为服务端密钥签发的测试 JWT（调用方可反向验证密钥一致性）
+→ 测试 JWT 的 purpose=connection_test / captcha=test_only，不能用于业务验证
 → data.server_secret_explicit 表示是否显式配置了 PASS_TOKEN_SECRET</code></pre>
 
         <h3>在线校验（v2.4.1+）</h3>
@@ -398,7 +401,7 @@ POST /api/v1/captcha/text/verify        # body: {"token","code"}</code></pre>
 
       <div class="section" id="插件接入">
         <h2>WordPress 插件接入</h2>
-        <p>仓库内置 <code>wordpress/captcha-guard/</code> 插件（安装包 <code>captcha-guard-1.0.10.zip</code>）：后台选择验证方式，保护登录/注册/评论/找回密码表单。</p>
+        <p>仓库内置 <code>wordpress/captcha-guard/</code> 插件（安装包 <code>captcha-guard-1.1.0.zip</code>）：后台选择验证方式，保护登录/注册/评论/找回密码表单。</p>
         <h3>配置流程</h3>
         <ol>
           <li>后台 → API Key 卡片 → 复制插件连接配置（服务地址 / API Key / PASS_TOKEN_SECRET）</li>
@@ -408,7 +411,7 @@ POST /api/v1/captcha/text/verify        # body: {"token","code"}</code></pre>
         <h3>两种校验模式</h3>
         <ul>
           <li><strong>本地验签</strong>（推荐，管理员）：填写 PASS_TOKEN_SECRET，插件本地验证 JWT</li>
-          <li><strong>在线校验</strong>（普通用户）：密钥留空，插件调用 <code>/api/v1/captcha/validate</code>（服务端需 v2.4.1+）</li>
+          <li><strong>在线校验</strong>（普通用户）：密钥留空，插件调用 <code>/api/v1/captcha/validate</code>（配套插件 v1.1.0 需服务端 v2.5.0+）</li>
         </ul>
         <blockquote>登录保护开启时，插件自动拒绝 XML-RPC 认证（暴力破解高危入口）；REST 评论创建同样受保护。</blockquote>
       </div>
@@ -433,10 +436,9 @@ POST /api/v1/captcha/text/verify        # body: {"token","code"}</code></pre>
       <div class="section" id="生产建议">
         <h2>安全与生产建议</h2>
         <ol>
-          <li>设置 <code>ENV=production</code>，凭据写入 <code>.env</code>（<code>SECRET_KEY</code> 用 <code>openssl rand -hex 32</code> 生成并固定）</li>
-          <li>生产环境建议单独设置 <code>PASS_TOKEN_SECRET</code>，缩小业务侧密钥扩散面</li>
+          <li>设置 <code>ENV=production</code>，凭据写入 <code>.env</code>（<code>SECRET_KEY</code> 与 <code>PASS_TOKEN_SECRET</code> 分别用 <code>openssl rand -hex 32</code> 生成并固定，且必须不同）</li>
           <li>启用 Redis 实现多实例共享 Token 与限流</li>
-          <li>前置 Nginx/Caddy 做 HTTPS 与连接级限流；配置 <code>TRUSTED_PROXIES</code> 后才信任 <code>X-Forwarded-For</code>（防伪造）</li>
+          <li>前置 Nginx/Caddy 做 HTTPS 与连接级限流；配置 <code>TRUSTED_PROXIES</code> 后从 XFF 右侧跳过可信代理取真实来源，代理应标准追加 XFF</li>
           <li>确认 <code>DB_PATH</code> 持久化（Docker 卷 <code>/data</code>），避免重启丢失 Key/用户数据</li>
           <li>业务方校验 pass_token 时：本地验签需保管密钥；无密钥场景使用在线校验接口</li>
           <li>普通用户按组分配配额；删除离职用户会级联删除其 Key</li>
@@ -449,7 +451,7 @@ POST /api/v1/captcha/text/verify        # body: {"token","code"}</code></pre>
         <h4>Q: 登录提示"验证码错误或已过期"？</h4>
         <p>点击验证码图片刷新后重试；验证码一次性使用，多次提交会失效。频繁获取会被限流（429，默认 10 次/分钟）。</p>
         <h4>Q: 普通用户配置 WordPress 插件时 PASS_TOKEN_SECRET 填什么？</h4>
-        <p>留空即可——插件自动切换为在线校验模式（服务端 v2.4.1+），只需填写 API 服务地址与自己的 API Key。</p>
+        <p>留空即可——插件自动切换为在线校验模式（配套插件 v1.1.0 需服务端 v2.5.0+），只需填写 API 服务地址与自己的 API Key。</p>
         <h4>Q: 汉字显示为方框？</h4>
         <p>Docker 镜像已内置 Noto CJK；裸机部署请安装 <code>fonts-noto-cjk</code> 或将字体放入 <code>fonts/</code> 目录后重启。</p>
         <h4>Q: 服务端重启后 Key/用户丢失？</h4>
@@ -459,7 +461,7 @@ POST /api/v1/captcha/text/verify        # body: {"token","code"}</code></pre>
         <h4>Q: 后台提示"无效或缺失 API Key"？</h4>
         <p>服务端数据库无该 Key（多半被重置或 Key 被禁用）。在后台重新创建 Key 并复制配置到接入方；确认 <code>DB_PATH</code> 已持久化。</p>
         <h4>Q: 演示页/文档页的 Key 会被滥用吗？</h4>
-        <p>演示页与文档页使用独立的 <code>cg-demo-*</code> 受限 Key：不在页面展示、每次服务重启自动轮换、后台可禁用，并受全局限流（<code>DEMO_KEY_RATE</code>，默认 100 次/分钟、所有 IP 合计）保护，换 IP 也无法绕过。业务 Key 不会出现在页面源码中。</p>
+        <p>演示页与文档页使用独立的 <code>cg-demo-*</code> 受限 Key：不在页面展示、多实例共享、禁用/删除后自动重建，并受全局限流（<code>DEMO_KEY_RATE</code>，默认 100 次/分钟、所有 IP 合计）保护，换 IP 也无法绕过。业务 Key 不会出现在页面源码中。</p>
         <h4>Q: TRUSTED_PROXIES 在 .env 里不生效？</h4>
         <p>Docker 部署时该变量由 compose 注入（<code>TRUSTED_PROXIES=${TRUSTED_PROXIES:-}</code>）：确认 compose 已更新到最新、<code>.env</code> 已配置（如 <code>TRUSTED_PROXIES=127.0.0.1</code>），并执行 <code>docker compose up -d</code> 重启容器（无需重建镜像）。</p>
         <h4>Q: 构建卡在 apt-get？</h4>

@@ -19,7 +19,7 @@
  * 用法：
  *   <script src="https://your-host/static/captcha-sdk.js"></script>
  *   CaptchaSDK.verify({
- *     apiKey: 'demo-api-key-captcha-2026',
+ *     apiKey: '<your-api-key>',
  *     type: 'click',          // 'click' | 'slider'
  *     baseUrl: '',            // API 根路径，同域可留空
  *   }).then(function (passToken) {

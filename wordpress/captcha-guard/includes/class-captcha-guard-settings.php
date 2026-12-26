@@ -130,14 +130,6 @@ class Captcha_Guard_Settings {
 			'captcha-guard',
 			'cg_general'
 		);
-		add_settings_field(
-			'bypass_when_unavailable',
-			__( '服务不可用时放行', 'captcha-guard' ),
-			array( $this, 'field_bypass' ),
-			'captcha-guard',
-			'cg_general'
-		);
-
 		add_settings_section(
 			'cg_integrations',
 			__( '保护范围', 'captcha-guard' ),
@@ -210,7 +202,6 @@ class Captcha_Guard_Settings {
 		if ( '' === $out['fail_message'] ) {
 			$out['fail_message'] = '安全验证未通过，请重试。';
 		}
-		$out['bypass_when_unavailable'] = empty( $input['bypass_when_unavailable'] ) ? 0 : 1;
 		$out['comment_only_guests']     = isset( $input['comment_only_guests'] ) ? 1 : 0;
 
 		$out['integrations'] = array();
@@ -232,7 +223,7 @@ class Captcha_Guard_Settings {
 	 * 通用设置说明。
 	 */
 	public function render_general_help() {
-		echo '<p>' . esc_html__( '对接"动态验证码管理系统"（captcha_system）服务。需要在验证码服务端创建 API Key，并记录其 PASS_TOKEN_SECRET（未单独设置时即 SECRET_KEY）。', 'captcha-guard' ) . '</p>';
+		echo '<p>' . esc_html__( '对接"动态验证码管理系统"（captcha_system v2.5.0+）服务。需要创建 API Key；本地验签需填写服务端独立配置的 PASS_TOKEN_SECRET，留空则使用在线校验。', 'captcha-guard' ) . '</p>';
 	}
 
 	/**
@@ -319,11 +310,6 @@ class Captcha_Guard_Settings {
 			esc_attr( CG_OPTION ),
 			esc_attr( $this->value( 'fail_message' ) )
 		);
-	}
-
-	public function field_bypass() {
-		$checked = $this->guard->option( 'bypass_when_unavailable', 0 ) ? ' checked="checked"' : '';
-		echo '<label><input type="checkbox" name="' . esc_attr( CG_OPTION ) . '[bypass_when_unavailable]" value="1"' . $checked . ' /> ' . esc_html__( '验证码服务不可用时放行（仅建议调试阶段开启）', 'captcha-guard' ) . '</label>';
 	}
 
 	public function field_integrations() {

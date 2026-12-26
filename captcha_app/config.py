@@ -2,15 +2,23 @@
 import os
 import secrets
 import sys
+from . import __version__
 
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
-SECRET_KEY = os.environ.get("SECRET_KEY", "change-me-in-production-" + secrets.token_hex(8))
+APP_VERSION = __version__
+_SECRET_KEY_RAW = os.environ.get("SECRET_KEY")
+SECRET_KEY = _SECRET_KEY_RAW if _SECRET_KEY_RAW is not None else "change-me-in-production-" + secrets.token_hex(8)
 # 业务 pass_token 独立签发密钥（未设置时回退 SECRET_KEY；生产建议单独设置，减小密钥扩散面）
-PASS_TOKEN_SECRET = os.environ.get("PASS_TOKEN_SECRET", SECRET_KEY)
+_PASS_TOKEN_SECRET_RAW = os.environ.get("PASS_TOKEN_SECRET", "")
+PASS_TOKEN_SECRET_EXPLICIT = bool(str(_PASS_TOKEN_SECRET_RAW or "").strip())
+PASS_TOKEN_SECRET = str(_PASS_TOKEN_SECRET_RAW).strip() if PASS_TOKEN_SECRET_EXPLICIT else SECRET_KEY
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "admin123")
 JWT_EXPIRE_HOURS = 24
+# JWT 用途/受众隔离：管理会话、2FA 预令牌、业务验证凭证不能互相替代
+ADMIN_TOKEN_AUDIENCE = "captcha-system-admin"
+PASS_TOKEN_AUDIENCE = "captcha-system-pass"
 CAPTCHA_EXPIRE_SECONDS = int(os.environ.get("CAPTCHA_EXPIRE", "120"))
 # 业务 pass_token 独立短时效（秒）
 PASS_TOKEN_EXPIRE_SECONDS = int(os.environ.get("PASS_TOKEN_EXPIRE", "60"))
@@ -30,6 +38,8 @@ MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", "65536"))
 REQUEST_TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "15"))
 # 最大并发连接数，超限直接拒绝新连接（防连接洪水耗尽句柄/线程）
 MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "64"))
+# 单个来源 IP 的最大并发连接数；防止一个来源占满全部槽位（0 表示不限制）
+MAX_CONCURRENT_PER_IP = int(os.environ.get("MAX_CONCURRENT_PER_IP", "16"))
 
 RATE_LIMIT_GENERATE = int(os.environ.get("RATE_LIMIT_GENERATE", "30"))
 RATE_LIMIT_WINDOW = 60
@@ -60,17 +70,38 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "")
 # 例如: "192.168.1.0/24,10.0.0.1" 或 "127.0.0.1"
 TRUSTED_PROXIES = os.environ.get("TRUSTED_PROXIES", "")
 
-def _cred_insecure(v, bad_default):
-    """凭据不安全判定：未设置/空白，或等于已知默认值。"""
-    return not (v and str(v).strip()) or v == bad_default
+_KNOWN_PLACEHOLDERS = {
+    "change-me-please-openssl-rand-hex-32",
+    "change-me-please-strong-password",
+    "change-me-please-api-key",
+}
+
+
+def _cred_insecure(v, bad_default, min_length=1):
+    """凭据不安全判定：空白、已知默认值、示例占位符或长度不足。"""
+    s = str(v or "").strip()
+    low = s.lower()
+    return (
+        not s
+        or s == bad_default
+        or low in _KNOWN_PLACEHOLDERS
+        or low.startswith("change-me")
+        or (min_length > 1 and len(s) < min_length)
+    )
 
 
 INSECURE_DEFAULTS = {
     # ADMIN_USER 仅校验非空（"admin" 默认名配强密码可接受，不强制改名）
     "ADMIN_USER": not (ADMIN_USER and str(ADMIN_USER).strip()),
-    "ADMIN_PASS": _cred_insecure(ADMIN_PASS, "admin123"),
-    "DEFAULT_API_KEY": _cred_insecure(DEFAULT_API_KEY, "demo-api-key-captcha-2026"),
-    "SECRET_KEY": SECRET_KEY.startswith("change-me-in-production-") or not str(SECRET_KEY or "").strip(),
+    "ADMIN_PASS": _cred_insecure(ADMIN_PASS, "admin123", min_length=12),
+    "DEFAULT_API_KEY": _cred_insecure(DEFAULT_API_KEY, "demo-api-key-captcha-2026", min_length=16),
+    "SECRET_KEY": _cred_insecure(SECRET_KEY, "change-me-in-production-", min_length=32),
+    # 生产环境必须单独配置且不得与 SECRET_KEY 相同
+    "PASS_TOKEN_SECRET": (
+        not PASS_TOKEN_SECRET_EXPLICIT
+        or PASS_TOKEN_SECRET == SECRET_KEY
+        or _cred_insecure(PASS_TOKEN_SECRET, "change-me-in-production-", min_length=32)
+    ),
 }
 
 

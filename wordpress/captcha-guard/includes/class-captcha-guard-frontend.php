@@ -116,7 +116,6 @@ class Captcha_Guard_Frontend {
 			'sdkUrl'              => $sdk,
 			'forms'               => $forms,
 			'failMessage'         => (string) $this->guard->option( 'fail_message' ),
-			'bypassWhenUnavailable' => (bool) $this->guard->option( 'bypass_when_unavailable', 0 ),
 		);
 	}
 }

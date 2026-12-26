@@ -38,6 +38,7 @@ captcha.db
 *.db
 *.sqlite3
 /data/
+/tests/_runtime/
 
 # Environment variables
 .env

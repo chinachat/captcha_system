@@ -1,5 +1,6 @@
 """抗自动化：轨迹/时序分析与失败锁定（Redis 共享 / 内存兜底）"""
 import random
+import math
 from collections import defaultdict
 
 from . import config
@@ -177,39 +178,49 @@ def analyze_slider_track(track, offset_x, duration_ms) -> tuple:
     track: [{"x": float, "t": float}, ...]  t 为相对毫秒
     返回 (ok: bool, reason: str)
     """
-    if duration_ms is not None:
-        try:
-            duration_ms = float(duration_ms)
-        except Exception:
-            duration_ms = None
-    if duration_ms is not None:
-        if duration_ms < config.SLIDER_MIN_MS:
-            return False, "slide_too_fast"
-        if duration_ms > config.SLIDER_MAX_MS:
-            return False, "slide_too_slow"
+    if isinstance(duration_ms, bool) or duration_ms is None:
+        return False, "invalid_duration"
+    try:
+        duration_ms = float(duration_ms)
+    except (TypeError, ValueError):
+        return False, "invalid_duration"
+    if not math.isfinite(duration_ms):
+        return False, "invalid_duration"
+    if duration_ms < config.SLIDER_MIN_MS:
+        return False, "slide_too_fast"
+    if duration_ms > config.SLIDER_MAX_MS:
+        return False, "slide_too_slow"
 
-    if not track or not isinstance(track, list):
-        # 无轨迹时：仅靠时间，若也没有时间则拒绝（强制前端上报）
-        if duration_ms is None:
-            return False, "missing_track"
-        return True, "no_track_but_timing_ok"
+    if not isinstance(track, list) or not track:
+        return False, "missing_track"
 
     if len(track) < config.SLIDER_MIN_TRACK:
         return False, "track_too_short"
 
     xs, ts = [], []
     for p in track:
+        if not isinstance(p, dict):
+            continue
         try:
+            if isinstance(p.get("x"), bool) or isinstance(p.get("t"), bool):
+                continue
             xs.append(float(p.get("x", 0)))
             ts.append(float(p.get("t", 0)))
         except Exception:
             continue
+    if not all(math.isfinite(x) for x in xs) or not all(math.isfinite(t) for t in ts):
+        xs, ts = [], []
     if len(xs) < config.SLIDER_MIN_TRACK:
         return False, "track_invalid"
 
+    if ts[0] < 0 or ts[0] > 20 or abs(xs[0]) > 2:
+        return False, "track_invalid"
+    if ts[-1] > duration_ms + 100:
+        return False, "track_time_mismatch"
+
     # 时间必须单调递增
     for i in range(1, len(ts)):
-        if ts[i] + 1 < ts[i - 1]:
+        if ts[i] < ts[i - 1]:
             return False, "time_not_monotonic"
 
     # 终点应接近提交的 offset
@@ -229,7 +240,7 @@ def analyze_slider_track(track, offset_x, duration_ms) -> tuple:
                 residuals.append(abs(xs[i] - expected))
             avg_res = sum(residuals) / len(residuals)
             # 残差极小且采样点多 → 机器人匀速直线
-            if avg_res < 0.35 and n >= 8 and duration_ms and duration_ms < 800:
+            if avg_res < 0.35 and n >= 8 and duration_ms < 800:
                 return False, "too_linear"
 
     # 速度突变检测：瞬间跳变过大
@@ -246,19 +257,25 @@ def analyze_click_timing(timings, points) -> tuple:
     """
     timings: [t0, t1, ...] 相对毫秒，与 points 一一对应
     """
-    if not timings or not isinstance(timings, list):
+    if not timings or not isinstance(timings, list) or not isinstance(points, list):
         return False, "missing_timing"
     if len(timings) != len(points):
         return False, "timing_count_mismatch"
     try:
+        if any(isinstance(t, bool) for t in timings):
+            return False, "timing_invalid"
         ts = [float(t) for t in timings]
     except Exception:
+        return False, "timing_invalid"
+    if not all(math.isfinite(t) for t in ts):
+        return False, "timing_invalid"
+    if ts[0] < 0 or ts[0] > 20:
         return False, "timing_invalid"
     if ts[-1] < config.CLICK_MIN_TOTAL_MS:
         return False, "click_too_fast"
     for i in range(1, len(ts)):
         if ts[i] - ts[i - 1] < config.CLICK_MIN_GAP_MS:
             return False, "click_gap_too_small"
-        if ts[i] + 1 < ts[i - 1]:
+        if ts[i] < ts[i - 1]:
             return False, "time_not_monotonic"
     return True, "ok"

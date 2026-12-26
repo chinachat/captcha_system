@@ -3,9 +3,12 @@ import gzip
 import hmac
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import re
+import socket
+import threading
 import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
@@ -29,6 +32,7 @@ from .anti_bot import (
 from .api_keys import (
     check_api_key,
     create_api_key,
+    create_api_key_with_quota,
     delete_api_key,
     get_demo_key,
     list_api_keys,
@@ -40,10 +44,16 @@ from .db import get_db
 from .rate_limit import check_rate_limit
 from .redis_client import get_redis
 from .stats import get_stats
-from .tokens import consume_pass_jti, create_token, get_token, log_attempt, mark_used
+from .tokens import (
+    consume_pass_jti,
+    create_token,
+    get_token,
+    is_jti_revoked,
+    log_attempt,
+    mark_used,
+    revoke_jti,
+)
 from .users import (
-    authenticate_user,
-    count_keys,
     create_group,
     create_user,
     delete_group,
@@ -54,15 +64,25 @@ from .users import (
     list_users,
     update_group,
     update_user,
+    user_exists,
 )
-from .utils import b64_image, create_jwt, decode_jwt, now
+from .utils import (
+    PURPOSE_CAPTCHA_PASS,
+    PURPOSE_CONNECTION_TEST,
+    PURPOSE_PRE_2FA,
+    PURPOSE_SESSION,
+    b64_image,
+    create_jwt,
+    decode_jwt,
+    now,
+)
 
 # 模板内容缓存：path -> (mtime, content)，开发时改模板即失效
 _TEMPLATE_CACHE = {}
 
 
 class CaptchaHandler(BaseHTTPRequestHandler):
-    server_version = "CaptchaServer/2.1"
+    server_version = f"CaptchaServer/{config.APP_VERSION}"
     timeout = config.REQUEST_TIMEOUT
     # HTTP/1.1 keep-alive：复用连接，减少握手与线程创建开销（空闲由 timeout 兜底断开）
     protocol_version = "HTTP/1.1"
@@ -70,10 +90,42 @@ class CaptchaHandler(BaseHTTPRequestHandler):
     _MAX_REQUESTS_PER_CONN = 100
 
     def handle_one_request(self):
+        self._body_processed = False
+        self._raw_body = None
         self._req_count = getattr(self, "_req_count", 0) + 1
         if self._req_count > self._MAX_REQUESTS_PER_CONN:
             self.close_connection = True
-        super().handle_one_request()
+        self._header_done = threading.Event()
+        timer = threading.Timer(
+            config.REQUEST_TIMEOUT,
+            self._abort_if_slow,
+            args=(self._header_done,),
+        )
+        timer.daemon = True
+        timer.start()
+        try:
+            super().handle_one_request()
+        finally:
+            self._header_done.set()
+            timer.cancel()
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if ok:
+            done = getattr(self, "_header_done", None)
+            if done is not None:
+                done.set()
+        return ok
+
+    def _abort_if_slow(self, done_event):
+        """绝对读取截止时间：整个请求行+请求头（或请求体）不得超过 REQUEST_TIMEOUT。"""
+        if done_event.is_set():
+            return
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def log_message(self, fmt, *args):
         print(f"[{datetime.now().strftime('%H:%M:%S')}] {self.address_string()} {fmt % args}")
@@ -105,14 +157,72 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
+        has_connection_header = False
         if headers:
             for k, v in headers.items():
                 self.send_header(k, v)
+                if k.lower() == "connection":
+                    has_connection_header = True
+        if self.close_connection and not has_connection_header:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
     def _json_error(self, msg, code=400):
         self._send(code, {"ok": False, "msg": msg})
+
+    def _reject_body(self, msg, code=400):
+        self._body_processed = True
+        self._raw_body = None
+        self.close_connection = True
+        try:
+            self._send(code, {"ok": False, "msg": msg}, headers={"Connection": "close"})
+        except OSError:
+            pass
+        return None
+
+    def _read_request_body(self):
+        """在路由/鉴权前一次性限定并读取完整请求体，保证 keep-alive 请求边界。"""
+        if self._body_processed:
+            return self._raw_body
+        self._body_processed = True
+        if self.headers.get("Transfer-Encoding"):
+            return self._reject_body("不支持 Transfer-Encoding，请提供明确的 Content-Length")
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths:
+            if self.command in ("POST", "PUT", "DELETE", "PATCH"):
+                # 无长度声明的写请求不允许复用连接，避免边界歧义。
+                self.close_connection = True
+            self._raw_body = b""
+            return self._raw_body
+        if len(lengths) != 1 or "," in lengths[0]:
+            return self._reject_body("Content-Length 不明确")
+        try:
+            length = int(lengths[0].strip())
+            if length < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return self._reject_body("Content-Length 非法")
+        if length == 0:
+            self._raw_body = b""
+            return self._raw_body
+        if length > config.MAX_BODY_BYTES:
+            return self._reject_body("请求体过大", 413)
+        done = threading.Event()
+        timer = threading.Timer(config.REQUEST_TIMEOUT, self._abort_if_slow, args=(done,))
+        timer.daemon = True
+        timer.start()
+        try:
+            raw = self.rfile.read(length)
+        except OSError:
+            raw = b""
+        finally:
+            done.set()
+            timer.cancel()
+        if len(raw) != length:
+            return self._reject_body("请求体不完整")
+        self._raw_body = raw
+        return raw
 
     def _internal_error(self, e):
         """handler 未捕获异常的统一兜底：记录并返回 500 JSON，避免连接无响应断开。"""
@@ -123,34 +233,43 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             pass
 
     def _read_json(self):
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-        except (TypeError, ValueError):
-            length = 0
-        if length <= 0:
-            return {}
-        if length > config.MAX_BODY_BYTES:
-            self._json_error("请求体过大", 413)
+        raw = self._read_request_body()
+        if raw is None:
             return None
-        try:
-            return json.loads(self.rfile.read(length).decode("utf-8"))
-        except Exception:
+        if not raw:
             return {}
+        try:
+            def reject_constant(value):
+                raise ValueError(f"non-finite JSON constant: {value}")
+
+            data = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
+        except Exception:
+            self._json_error("请求体不是合法 JSON")
+            return None
+        if not isinstance(data, dict):
+            self._json_error("JSON 请求体必须是对象")
+            return None
+        return data
 
     def _client_ip(self):
-        """客户端真实 IP：仅当请求来自配置的可信代理时才信任 X-Forwarded-For，防止伪造绕过限流。"""
+        """客户端真实 IP：仅信任代理链右侧追加段，忽略客户端预填的最左值。"""
         peer = self.client_address[0]
         if config.TRUSTED_PROXIES:
-            forwarded = self.headers.get("X-Forwarded-For", "")
+            forwarded = ",".join(self.headers.get_all("X-Forwarded-For", []))
             if forwarded and self._peer_is_trusted(peer):
-                return forwarded.split(",")[0].strip()
+                # 标准反代（如 Nginx $proxy_add_x_forwarded_for）把真实来源追加在右侧。
+                # 从右向左跳过可信代理，取第一个不可信地址；左侧客户端预填内容不可信。
+                for raw in reversed(forwarded.split(",")):
+                    raw = raw.strip()
+                    try:
+                        addr = ipaddress.ip_address(raw)
+                    except ValueError:
+                        continue
+                    if not self._is_trusted_address(addr):
+                        return str(addr)
         return peer
 
-    def _peer_is_trusted(self, peer):
-        try:
-            src = ipaddress.ip_address(peer)
-        except ValueError:
-            return False
+    def _is_trusted_address(self, src):
         for item in config.TRUSTED_PROXIES.split(","):
             item = item.strip()
             if not item:
@@ -164,6 +283,13 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             except ValueError:
                 continue
         return False
+
+    def _peer_is_trusted(self, peer):
+        try:
+            src = ipaddress.ip_address(peer)
+        except ValueError:
+            return False
+        return self._is_trusted_address(src)
 
     def _ua(self):
         return self.headers.get("User-Agent", "")[:200]
@@ -204,20 +330,47 @@ class CaptchaHandler(BaseHTTPRequestHandler):
     def _auth_data(self):
         """解析当前登录用户（JWT 或 Cookie），返回 payload 或 None。"""
         auth = self.headers.get("Authorization", "")
+        data = None
         if auth.startswith("Bearer "):
-            data = decode_jwt(auth[7:])
-            if data:
-                return data
-        cookie = self.headers.get("Cookie", "")
-        m = re.search(r"admin_token=([^;]+)", cookie)
-        if m:
-            return decode_jwt(m.group(1))
-        return None
+            data = decode_jwt(
+                auth[7:],
+                purpose=PURPOSE_SESSION,
+                audience=config.ADMIN_TOKEN_AUDIENCE,
+            )
+        if not data:
+            cookie = self.headers.get("Cookie", "")
+            m = re.search(r"admin_token=([^;]+)", cookie)
+            if m:
+                data = decode_jwt(
+                    m.group(1),
+                    purpose=PURPOSE_SESSION,
+                    audience=config.ADMIN_TOKEN_AUDIENCE,
+                )
+        if not data:
+            return None
+        role, user = data.get("role"), data.get("user")
+        if role not in ("admin", "user") or not isinstance(user, str) or not user:
+            return None
+        if role == "admin" and user != config.ADMIN_USER:
+            return None
+        if role == "user" and user == config.ADMIN_USER:
+            return None
+        jti = data.get("jti")
+        if not isinstance(jti, str) or not jti or is_jti_revoked(jti):
+            return None
+        current = twofa.session_version(user)
+        try:
+            token_ver = int(data.get("ver"))
+        except (TypeError, ValueError):
+            return None
+        if current is None or token_ver != int(current):
+            return None
+        return data
 
     def _current_user(self):
-        """当前登录用户名（默认 admin）。"""
+        """当前登录用户名；无合法会话时返回 None。"""
         data = self._auth_data()
-        return data.get("user", config.ADMIN_USER) if data else config.ADMIN_USER
+        return data.get("user") if data else None
 
     def _is_admin_request(self):
         data = self._auth_data()
@@ -237,6 +390,11 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         if row["type"] != ctype:
             self._json_error("验证码类型不匹配", 400)
             return None
+        # 先原子占用，再进行比较；并发请求只有一个能进入验证逻辑。
+        if not mark_used(token_id):
+            self._json_error("验证码已使用", 400)
+            return None
+        row["used"] = 1
         return row
 
     def _check_lock(self):
@@ -253,11 +411,16 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         return True
 
     def do_OPTIONS(self):
-        self._send(204)
+        try:
+            if self._read_request_body() is not None:
+                self._send(204)
+        except Exception as e:
+            self._internal_error(e)
 
     def do_GET(self):
         try:
-            self._handle_get()
+            if self._read_request_body() is not None:
+                self._handle_get()
         except Exception as e:
             self._internal_error(e)
 
@@ -289,7 +452,7 @@ class CaptchaHandler(BaseHTTPRequestHandler):
                 for k in data.get("api_keys", []):
                     k["connect"] = self._key_connect_info(k["key"], include_secret=auth.get("role") == "admin")
                 # 当前登录账号的二次验证状态（安全设置卡片数据源）
-                data["twofa_enabled"] = twofa.is_enabled(auth.get("user", config.ADMIN_USER))
+                data["twofa_enabled"] = twofa.is_enabled(auth.get("user") or "")
                 self._send(200, {"ok": True, "data": data})
         elif path == "/api/v1/admin/keys":
             if self._require_auth():
@@ -321,7 +484,8 @@ class CaptchaHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            self._handle_post()
+            if self._read_request_body() is not None:
+                self._handle_post()
         except Exception as e:
             self._internal_error(e)
 
@@ -341,7 +505,7 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             "/api/v1/admin/login/2fa": self._api_login_2fa,
             "/api/v1/admin/2fa/setup": self._api_2fa_setup,
             "/api/v1/admin/2fa/confirm": self._api_2fa_confirm,
-            "/api/v1/admin/logout": lambda: self._send(200, {"ok": True}),
+            "/api/v1/admin/logout": self._api_logout,
             "/api/v1/admin/captcha/generate": self._api_login_captcha_generate,
             "/api/v1/admin/keys": self._api_create_key,
             "/api/v1/admin/users": self._api_create_user,
@@ -358,13 +522,16 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         me = self._current_user()
         if self._is_admin_request():
             return True
+        if not me:
+            return False
         conn_owner = get_db()
         row = conn_owner.execute("SELECT owner FROM api_keys WHERE key = ?", (key_value,)).fetchone()
         return bool(row and row["owner"] == me)
 
     def do_PUT(self):
         try:
-            self._handle_put()
+            if self._read_request_body() is not None:
+                self._handle_put()
         except Exception as e:
             self._internal_error(e)
 
@@ -420,14 +587,20 @@ class CaptchaHandler(BaseHTTPRequestHandler):
                 return
             password = (body.get("password") or "").strip()
             group_id = body.get("group_id")
+            if group_id is not None:
+                try:
+                    group_id = int(group_id)
+                except (TypeError, ValueError):
+                    self._json_error("用户组不存在", 400)
+                    return
             enabled = body.get("enabled")
-            ok = update_user(
+            ok, msg = update_user(
                 username,
                 password=password if password else None,
                 group_id=group_id if group_id is not None else None,
                 enabled=enabled if enabled is not None else None,
             )
-            self._send(200, {"ok": ok, "msg": "已更新" if ok else "用户不存在"})
+            self._send(200, {"ok": ok, "msg": msg or ("已更新" if ok else "更新失败")})
             return
         # 编辑用户组（管理员）
         m = re.match(r"^/api/v1/admin/groups/(\d+)$", path)
@@ -447,7 +620,8 @@ class CaptchaHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         try:
-            self._handle_delete()
+            if self._read_request_body() is not None:
+                self._handle_delete()
         except Exception as e:
             self._internal_error(e)
 
@@ -570,10 +744,16 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         if not token_id or offset_x is None:
             self._json_error("缺少 token 或 offset_x")
             return
+        if isinstance(offset_x, bool):
+            self._json_error("offset_x 必须是数字")
+            return
         try:
             offset_x = float(offset_x)
         except Exception:
             self._json_error("offset_x 必须是数字")
+            return
+        if not math.isfinite(offset_x):
+            self._json_error("offset_x 必须是有限数字")
             return
 
         row = self._verify_token(token_id, "slider")
@@ -585,7 +765,6 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         pos_ok = abs(offset_x - correct) <= config.SLIDER_TOLERANCE
         success = bool(pos_ok and behavior_ok)
 
-        mark_used(token_id)
         detail = f"offset={offset_x},correct={correct},pos={pos_ok},behavior={reason},dur={duration_ms}"
         log_attempt(token_id, "slider", success, detail, ip, self._ua(), api_key)
 
@@ -593,7 +772,9 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             record_success(ip, api_key)
             pass_token = create_jwt({"captcha": "passed", "type": "slider", "jti": token_id},
                                     expires_seconds=config.PASS_TOKEN_EXPIRE_SECONDS,
-                                    secret=config.PASS_TOKEN_SECRET)
+                                    secret=config.PASS_TOKEN_SECRET,
+                                    purpose=PURPOSE_CAPTCHA_PASS,
+                                    audience=config.PASS_TOKEN_AUDIENCE)
             self._send(200, {"ok": True, "msg": "验证通过", "pass_token": pass_token})
         else:
             record_fail(ip, api_key)
@@ -606,15 +787,18 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         """连接测试：校验 API Key 后，用服务端 PASS_TOKEN_SECRET 签发测试 pass_token。
 
         调用方（如 WordPress 插件）用自己配置的密钥反向验证该 token，
-        即可确认两端密钥一致。需先升级服务端到 v2.2.0+。
+        即可确认两端密钥一致。该令牌用途固定为 connection_test，不满足
+        captcha_pass 校验，不能作为业务验证通过凭证。
         """
         if not self._require_api_key() or not self._check_rl():
             return
         try:
             test_token = create_jwt(
-                {"captcha": "passed", "type": "test", "jti": f"test-{uuid.uuid4()}"},
+                {"captcha": "test_only", "type": "test", "jti": f"test-{uuid.uuid4()}"},
                 expires_seconds=60,
                 secret=config.PASS_TOKEN_SECRET,
+                purpose=PURPOSE_CONNECTION_TEST,
+                audience=config.PASS_TOKEN_AUDIENCE,
             )
         except Exception as e:
             print("[ERROR] captcha test:", e)
@@ -623,7 +807,7 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "data": {
             "pass_token": test_token,
             # 服务端是否显式配置了 PASS_TOKEN_SECRET（否则回退 SECRET_KEY）
-            "server_secret_explicit": bool(os.environ.get("PASS_TOKEN_SECRET", "")),
+            "server_secret_explicit": config.PASS_TOKEN_SECRET_EXPLICIT,
             "ts": now(),
         }})
 
@@ -642,12 +826,24 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         if not token or not isinstance(token, str):
             self._json_error("缺少 pass_token")
             return
-        payload = decode_jwt(token, secret=config.PASS_TOKEN_SECRET)
+        payload = decode_jwt(
+            token,
+            secret=config.PASS_TOKEN_SECRET,
+            purpose=PURPOSE_CAPTCHA_PASS,
+            audience=config.PASS_TOKEN_AUDIENCE,
+        )
         if not payload or payload.get("captcha") != "passed":
             self._send(200, {"ok": False, "msg": "验证未通过"})
             return
+        if payload.get("type") not in ("slider", "text", "click"):
+            self._send(200, {"ok": False, "msg": "验证未通过"})
+            return
         jti = str(payload.get("jti") or "")
-        if not consume_pass_jti(jti):
+        if not jti:
+            self._send(200, {"ok": False, "msg": "验证未通过"})
+            return
+        ttl = max(1, math.ceil(float(payload["exp"]) - now()) + 5)
+        if not consume_pass_jti(jti, ttl=ttl):
             self._send(200, {"ok": False, "msg": "验证码已使用"})
             return
         self._send(200, {"ok": True, "msg": "验证通过"})
@@ -674,7 +870,10 @@ class CaptchaHandler(BaseHTTPRequestHandler):
     def _api_text_verify(self):
         if not self._require_api_key():
             return
+        ip = self._client_ip()
         api_key = self._get_api_key()
+        if not self._check_lock():
+            return
         body = self._read_json()
         if body is None:
             return
@@ -687,14 +886,17 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         if row is None:
             return
         success = hmac.compare_digest(row["secret"].upper(), code)
-        mark_used(token_id)
-        log_attempt(token_id, "text", success, f"input={code}", self._client_ip(), self._ua(), api_key)
+        log_attempt(token_id, "text", success, f"input={code}", ip, self._ua(), api_key)
         if success:
+            record_success(ip, api_key)
             pass_token = create_jwt({"captcha": "passed", "type": "text", "jti": token_id},
                                     expires_seconds=config.PASS_TOKEN_EXPIRE_SECONDS,
-                                    secret=config.PASS_TOKEN_SECRET)
+                                    secret=config.PASS_TOKEN_SECRET,
+                                    purpose=PURPOSE_CAPTCHA_PASS,
+                                    audience=config.PASS_TOKEN_AUDIENCE)
             self._send(200, {"ok": True, "msg": "验证通过", "pass_token": pass_token})
         else:
+            record_fail(ip, api_key)
             self._send(200, {"ok": False, "msg": "验证码错误"})
 
     def _api_click_generate(self):
@@ -756,7 +958,6 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             return
 
         if len(points) != len(targets):
-            mark_used(token_id)
             record_fail(ip, api_key)
             log_attempt(token_id, "click", False,
                         f"count_mismatch points={len(points)} need={len(targets)}",
@@ -770,20 +971,29 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         pos_ok = True
         details = []
         for i, (pt, tg) in enumerate(zip(points, targets)):
+            if not isinstance(pt, dict):
+                pos_ok = False
+                details.append(f"p{i}=invalid")
+                break
             try:
+                if isinstance(pt.get("x"), bool) or isinstance(pt.get("y"), bool):
+                    raise ValueError
                 px = float(pt.get("x", -999))
                 py = float(pt.get("y", -999))
             except Exception:
                 pos_ok = False
                 details.append(f"p{i}=invalid")
                 break
+            if not (math.isfinite(px) and math.isfinite(py)):
+                pos_ok = False
+                details.append(f"p{i}=invalid")
+                break
             dist = ((px - tg["x"]) ** 2 + (py - tg["y"]) ** 2) ** 0.5
             details.append(f"p{i}={dist:.1f}")
-            if dist > tol:
+            if not (dist <= tol):
                 pos_ok = False
 
         success = bool(pos_ok and timing_ok)
-        mark_used(token_id)
         log_attempt(token_id, "click", success,
                     f"{';'.join(details)};timing={timing_reason}",
                     ip, self._ua(), api_key)
@@ -792,7 +1002,9 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             record_success(ip, api_key)
             pass_token = create_jwt({"captcha": "passed", "type": "click", "jti": token_id},
                                     expires_seconds=config.PASS_TOKEN_EXPIRE_SECONDS,
-                                    secret=config.PASS_TOKEN_SECRET)
+                                    secret=config.PASS_TOKEN_SECRET,
+                                    purpose=PURPOSE_CAPTCHA_PASS,
+                                    audience=config.PASS_TOKEN_AUDIENCE)
             self._send(200, {"ok": True, "msg": "验证通过", "pass_token": pass_token})
         else:
             record_fail(ip, api_key)
@@ -867,21 +1079,40 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             self._json_error("用户名或密码错误", 401)
             return
 
+        version = twofa.session_version(account)
+        if version is None:
+            record_login_fail(ip)
+            self._json_error("用户名或密码错误", 401)
+            return
+
         # 二次验证（TOTP）：已启用则先发短期 pre_token，验证通过后再发正式 JWT
         if twofa.is_enabled(account):
-            claims = {"role": role, "user": account, "step": "2fa", "jti": str(uuid.uuid4())}
+            claims = {
+                "role": role,
+                "user": account,
+                "ver": int(version),
+                "step": "2fa",
+                "jti": str(uuid.uuid4()),
+            }
             if user and user.get("group_id") is not None:
                 claims["group_id"] = user["group_id"]
-            pre_token = create_jwt(claims, expires_seconds=300)
+            pre_token = create_jwt(
+                claims,
+                expires_seconds=300,
+                purpose=PURPOSE_PRE_2FA,
+                audience=config.ADMIN_TOKEN_AUDIENCE,
+            )
             self._send(200, {"ok": False, "need_2fa": True, "pre_token": pre_token,
                              "msg": "请输入二次验证码"})
             return
 
         record_login_success(ip)
-        claims = {"role": role, "user": account}
-        if user and user.get("group_id") is not None:
-            claims["group_id"] = user["group_id"]
-        token = create_jwt(claims)
+        token = self._issue_session_token(
+            account, role, user.get("group_id") if user else None
+        )
+        if not token:
+            self._json_error("登录状态生成失败，请重试", 500)
+            return
         self._send_login_ok(token, account, role)
 
     def _api_login_2fa(self):
@@ -900,23 +1131,45 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             return
         pre_token = body.get("pre_token")
         code = (body.get("code") or "").strip()
-        payload = decode_jwt(pre_token) if pre_token else None
+        payload = decode_jwt(
+            pre_token,
+            purpose=PURPOSE_PRE_2FA,
+            audience=config.ADMIN_TOKEN_AUDIENCE,
+        ) if pre_token else None
         if not payload or payload.get("step") != "2fa":
             self._json_error("会话已失效，请重新登录", 401)
             return
         # pre_token 一次性消费：仅在 TOTP 校验通过后消费，输错动态码可重试不失效
         account = payload.get("user")
+        role = payload.get("role")
+        if (
+            not isinstance(account, str)
+            or role not in ("admin", "user")
+            or (role == "admin" and account != config.ADMIN_USER)
+            or (role == "user" and account == config.ADMIN_USER)
+        ):
+            self._json_error("会话已失效，请重新登录", 401)
+            return
         if twofa.verify(account, code):
+            current = twofa.session_version(account)
+            try:
+                pre_ver = int(payload.get("ver"))
+            except (TypeError, ValueError):
+                pre_ver = -1
+            if current is None or pre_ver != int(current):
+                self._json_error("会话已失效，请重新登录", 401)
+                return
             jti = str(payload.get("jti") or "")
-            if jti and not consume_pass_jti(jti, ttl=300):
+            ttl = max(1, math.ceil(float(payload["exp"]) - now()) + 5)
+            if not jti or not consume_pass_jti(jti, ttl=ttl):
                 self._json_error("会话已使用，请重新登录", 401)
                 return
             record_login_success(ip)
-            claims = {"role": payload.get("role", "user"), "user": account}
-            if payload.get("group_id") is not None:
-                claims["group_id"] = payload["group_id"]
-            token = create_jwt(claims)
-            self._send_login_ok(token, account, claims["role"])
+            token = self._issue_session_token(account, role, payload.get("group_id"))
+            if not token:
+                self._json_error("登录状态生成失败，请重试", 500)
+                return
+            self._send_login_ok(token, account, role)
         else:
             record_login_fail(ip)
             self._send(200, {"ok": False, "msg": "二次验证码不正确，请重试"})
@@ -961,7 +1214,7 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         auth = self._require_auth()
         if not auth:
             return
-        account = auth.get("user", config.ADMIN_USER)
+        account = auth.get("user")
         secret = totp.generate_secret()
         self._send(200, {"ok": True, "data": {
             "account": account,
@@ -978,7 +1231,7 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         body = self._read_json()
         if body is None:
             return
-        account = auth.get("user", config.ADMIN_USER)
+        account = auth.get("user")
         secret = (body.get("secret") or "").strip()
         code = (body.get("code") or "").strip()
         if not secret or not code:
@@ -1001,7 +1254,7 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         body = self._read_json()
         if body is None:
             return
-        account = auth.get("user", config.ADMIN_USER)
+        account = auth.get("user")
         code = (body.get("code") or "").strip()
         if not twofa.is_enabled(account):
             self._json_error("未启用二次验证", 400)
@@ -1023,13 +1276,14 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             return 400
         if row.get("expires_at", 0) < now() and not get_redis():
             return 400
+        if not mark_used(token_id):
+            return 400
         ok = hmac.compare_digest(row["secret"].upper(), code)
-        mark_used(token_id)
         return True if ok else 400
 
     def _send_login_ok(self, token, user, role):
         cookie = f"admin_token={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={config.JWT_EXPIRE_HOURS*3600}"
-        if self.headers.get("X-Forwarded-Proto", "").lower() == "https":
+        if self._cookie_secure():
             cookie += "; Secure"
         self._send(200, {
             "ok": True,
@@ -1038,6 +1292,40 @@ class CaptchaHandler(BaseHTTPRequestHandler):
             "role": role,
             "msg": "登录成功",
         }, headers={"Set-Cookie": cookie})
+
+    def _cookie_secure(self):
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+        return proto == "https"
+
+    def _issue_session_token(self, account, role, group_id=None):
+        version = twofa.session_version(account)
+        if version is None:
+            return None
+        claims = {
+            "role": role,
+            "user": account,
+            "ver": int(version),
+            "jti": str(uuid.uuid4()),
+        }
+        if group_id is not None:
+            claims["group_id"] = group_id
+        return create_jwt(
+            claims,
+            purpose=PURPOSE_SESSION,
+            audience=config.ADMIN_TOKEN_AUDIENCE,
+        )
+
+    def _api_logout(self):
+        data = self._auth_data()
+        if data:
+            try:
+                revoke_jti(data.get("jti", ""), float(data.get("exp", now())))
+            except (TypeError, ValueError):
+                pass
+        cookie = "admin_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+        if self._cookie_secure():
+            cookie += "; Secure"
+        self._send(200, {"ok": True, "msg": "已退出登录"}, headers={"Set-Cookie": cookie})
 
     def _request_base_url(self):
         """根据请求推导插件可填写的 API 服务地址（尊重反向代理的 X-Forwarded-Proto）。"""
@@ -1072,16 +1360,22 @@ class CaptchaHandler(BaseHTTPRequestHandler):
 
         if self._is_admin_request():
             # 管理员：可指定归属用户，默认自己，不限制数量
-            owner = (body.get("owner") or self._current_user()).strip()[:64]
+            owner = (body.get("owner") or self._current_user() or "").strip()[:64]
+            if not owner or (owner != config.ADMIN_USER and not user_exists(owner)):
+                self._json_error("归属用户不存在", 400)
+                return
+            key = create_api_key(name, note, owner)
         else:
             # 普通用户：只能为自己创建，受所在组配额限制
             owner = self._current_user()
-            if count_keys(owner) >= key_quota_for(owner):
-                self._send(403, {"ok": False,
-                                 "msg": f"已达到 API Key 数量上限（{key_quota_for(owner)} 个），请联系管理员"})
+            if not owner:
+                self._json_error("未登录或登录已过期", 401)
+                return
+            key, err = create_api_key_with_quota(name, note, owner, key_quota_for(owner))
+            if not key:
+                self._send(403, {"ok": False, "msg": err or "创建 Key 失败"})
                 return
 
-        key = create_api_key(name, note, owner)
         self._send(200, {"ok": True, "data": {
             "key": key, "name": name, "note": note, "owner": owner,
             "connect": self._key_connect_info(key, include_secret=self._is_admin_request()),
@@ -1093,9 +1387,17 @@ class CaptchaHandler(BaseHTTPRequestHandler):
         body = self._read_json()
         if body is None:
             return
-        username = (body.get("username") or "").strip()[:32]
+        username = (body.get("username") or "").strip()
         password = (body.get("password") or "").strip()
-        group_id = body.get("group_id") or ensure_default_group()
+        raw_group = body.get("group_id")
+        if raw_group:
+            try:
+                group_id = int(raw_group)
+            except (TypeError, ValueError):
+                self._json_error("用户组不存在", 400)
+                return
+        else:
+            group_id = ensure_default_group()
         ok, msg, user = create_user(username, password, group_id)
         if not ok:
             self._json_error(msg, 400)

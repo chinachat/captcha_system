@@ -34,7 +34,6 @@ class Captcha_Guard {
 		'integrations'            => array( 'login' ),
 		'comment_only_guests'     => 1,
 		'fail_message'            => '安全验证未通过，请重试。',
-		'bypass_when_unavailable' => 0,
 	);
 
 	/**
@@ -169,10 +168,25 @@ class Captcha_Guard {
 			add_action( 'pre_comment_on_post', array( $this, 'check_comment_captcha' ) );
 			// REST API 创建评论路径（/wp-json/wp/v2/comments）。
 			add_filter( 'rest_pre_insert_comment', array( $this, 'check_rest_comment_captcha' ), 10, 2 );
+			// WordPress 核心 wp.newComment 不触发以上两个钩子，评论保护开启时直接移除该方法。
+			add_filter( 'xmlrpc_methods', array( $this, 'filter_xmlrpc_methods' ) );
 		}
 		if ( $this->integration_enabled( 'lostpassword' ) ) {
 			add_action( 'lostpassword_post', array( $this, 'check_lostpassword_captcha' ) );
 		}
+	}
+
+	/**
+	 * XML-RPC 评论方法不经过表单/REST 验证码钩子；评论保护开启时整体禁用。
+	 *
+	 * @param array $methods 暴露的 XML-RPC 方法。
+	 * @return array
+	 */
+	public function filter_xmlrpc_methods( $methods ) {
+		if ( is_array( $methods ) ) {
+			unset( $methods['wp.newComment'] );
+		}
+		return $methods;
 	}
 
 	/**
@@ -343,9 +357,9 @@ class Captcha_Guard {
 						$checks[] = array(
 							'ok'     => true,
 							'label'  => __( '校验模式', 'captcha-guard' ),
-							'detail' => __( '在线校验模式（服务端验签，需服务端 v2.4.1+）', 'captcha-guard' ),
+							'detail' => __( '在线校验模式（服务端验签，需服务端 v2.5.0+）', 'captcha-guard' ),
 						);
-					} elseif ( is_array( $payload ) && 'passed' === $payload['captcha'] ) {
+					} elseif ( Captcha_Guard_Verify::is_connection_payload( $payload ) ) {
 						$checks[] = array(
 							'ok'     => true,
 							'label'  => __( 'PASS_TOKEN_SECRET 一致性', 'captcha-guard' ),

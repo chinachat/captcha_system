@@ -546,7 +546,17 @@ async function submit2fa() {
   }
 }
 
-function logout() {
+async function logout() {
+  const token = adminToken;
+  if (token) {
+    try {
+      await fetch("/api/v1/admin/logout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+        body: "{}"
+      });
+    } catch (e) { /* 即使网络失败也清理本地登录态 */ }
+  }
   adminToken = "";
   localStorage.removeItem("admin_token");
   localStorage.removeItem("cg_role");
@@ -629,7 +639,7 @@ async function confirm2fa() {
       method: "POST",
       body: JSON.stringify({ secret: twofaSetup.secret, code })
     });
-    if (json.ok) { alert("二次验证已启用"); twofaSetup = null; refreshSecPanel(); }
+    if (json.ok) { alert("二次验证已启用，请重新登录"); twofaSetup = null; logout(); }
     else alert(json.msg || "绑定失败");
   } catch (e) { alert("请求失败：" + e.message); }
 }
@@ -638,11 +648,14 @@ async function disable2fa() {
   if (!code) return;
   try {
     const json = await api("/api/v1/admin/2fa", { method: "DELETE", body: JSON.stringify({ code }) });
-    if (json.ok) { alert("二次验证已关闭"); refreshSecPanel(); }
+    if (json.ok) { alert("二次验证已关闭，请重新登录"); logout(); }
     else alert(json.msg || "操作失败");
   } catch (e) { alert("请求失败：" + e.message); }
 }
-async function resetUser2fa(username) {
+async function resetUser2fa(idx) {
+  const user = usersCache[idx];
+  if (!user) return;
+  const username = user.username;
   if (!confirm("确定重置 " + username + " 的二次验证？重置后该用户登录不再要求动态码。")) return;
   try {
     const json = await api(`/api/v1/admin/users/${encodeURIComponent(username)}/2fa`, { method: "DELETE" });
@@ -670,11 +683,17 @@ async function createKey() {
   } else alert(json.msg || "创建失败");
 }
 
-async function toggleKey(key, enable) {
+async function toggleKey(idx, enable) {
+  const k = (window.__cg_keys || [])[idx];
+  if (!k) return;
+  const key = k.key;
   await api(`/api/v1/admin/keys/${encodeURIComponent(key)}/${enable ? "enable" : "disable"}`, { method: "PUT" });
   loadStats();
 }
-async function deleteKey(key) {
+async function deleteKey(idx) {
+  const k = (window.__cg_keys || [])[idx];
+  if (!k) return;
+  const key = k.key;
   if (!confirm("确定删除此 API Key？")) return;
   const json = await api(`/api/v1/admin/keys/${encodeURIComponent(key)}`, { method: "DELETE" });
   if (!json.ok) alert(json.msg || "删除失败");
@@ -788,9 +807,9 @@ async function loadStats() {
           <span style="margin-left:auto">
             <button class="btn btn-sm btn-gray" onclick="editKey(${i})">编辑</button>
             ${k.enabled
-              ? `<button class="btn btn-sm btn-gray" onclick="toggleKey('${escAttr(k.key)}', false)">禁用</button>`
-              : `<button class="btn btn-sm" onclick="toggleKey('${escAttr(k.key)}', true)">启用</button>`}
-            <button class="btn btn-sm btn-danger" onclick="deleteKey('${escAttr(k.key)}')">删除</button>
+              ? `<button class="btn btn-sm btn-gray" onclick="toggleKey(${i}, false)">禁用</button>`
+              : `<button class="btn btn-sm" onclick="toggleKey(${i}, true)">启用</button>`}
+            <button class="btn btn-sm btn-danger" onclick="deleteKey(${i})">删除</button>
           </span>
         </div>
         <div id="cg-edit-${i}" style="display:none;margin-top:8px">
@@ -804,7 +823,7 @@ async function loadStats() {
         ${cfgRow("API Key", "api_key")}
         ${cfgRow("PASS_TOKEN_SECRET", "pass_token_secret")}
         <div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <button class="btn btn-sm" onclick="copyConnect('${escAttr(k.key)}')">复制全部配置</button>
+          <button class="btn btn-sm" onclick="copyConnect(${i})">复制全部配置</button>
           <span style="font-size:12px;color:#b45309">PASS_TOKEN_SECRET 为服务端签名密钥，请妥善保管，勿泄露。</span>
         </div>
       </div>`;
@@ -821,18 +840,23 @@ async function loadUsers() {
     if (!json.ok) return;
     usersCache = json.data || [];
     const sel = document.getElementById("newUserGroup");
-    const selKey = document.getElementById("newKeyOwner");
-    for (const s of [sel, selKey]) {
-      if (!s) continue;
-      const prev = s.value;
-      s.innerHTML = "";
-      if (s === selKey) {
-        s.appendChild(new Option("归属用户（默认自己）", ""));
-      }
+    if (sel) {
+      const prev = sel.value;
+      sel.innerHTML = "";
       (groupsCache.length ? groupsCache : [{ id: "", name: "默认组" }]).forEach(g => {
-        s.appendChild(new Option(esc(g.name || ("组#" + g.id)), g.id));
+        sel.appendChild(new Option(g.name || ("组#" + g.id), g.id));
       });
-      s.value = prev;
+      sel.value = prev;
+    }
+    const selKey = document.getElementById("newKeyOwner");
+    if (selKey) {
+      const prev = selKey.value;
+      selKey.innerHTML = "";
+      selKey.appendChild(new Option("归属用户（默认自己）", ""));
+      usersCache.forEach(u => {
+        selKey.appendChild(new Option(u.username + (u.enabled ? "" : "（已禁用）"), u.username));
+      });
+      selKey.value = prev;
     }
     document.getElementById("userBody").innerHTML = usersCache.map((u, i) => `
       <tr>
@@ -844,8 +868,8 @@ async function loadUsers() {
         <td style="color:#8b9bb8;font-size:12px">${u.created_at ? new Date(u.created_at * 1000).toLocaleString("zh-CN") : "-"}</td>
         <td>
           <button class="btn btn-sm btn-gray" onclick="showEditUser(${i})">编辑</button>
-          ${u.totp_enabled ? `<button class="btn btn-sm btn-gray" onclick="resetUser2fa('${escAttr(u.username)}')">重置2FA</button>` : ""}
-          <button class="btn btn-sm btn-danger" onclick="deleteUser('${escAttr(u.username)}')">删除</button>
+          ${u.totp_enabled ? `<button class="btn btn-sm btn-gray" onclick="resetUser2fa(${i})">重置2FA</button>` : ""}
+          <button class="btn btn-sm btn-danger" onclick="deleteUser(${i})">删除</button>
         </td>
       </tr>
       <tr id="editUserRow-${i}" style="display:none">
@@ -893,7 +917,10 @@ async function saveUser(idx) {
   if (json.ok) { alert("已更新"); loadUsers(); }
   else alert(json.msg || "更新失败");
 }
-async function deleteUser(username) {
+async function deleteUser(idx) {
+  const user = usersCache[idx];
+  if (!user) return;
+  const username = user.username;
   if (!confirm("确定删除用户 " + username + "？其 API Key 将一并删除！")) return;
   const json = await api(`/api/v1/admin/users/${encodeURIComponent(username)}`, { method: "DELETE" });
   if (!json.ok) alert(json.msg || "删除失败");
@@ -1053,8 +1080,8 @@ function copyField(idx, field) {
 }
 
 /* 复制插件连接配置（Key 行按钮） */
-function copyConnect(key) {
-  const k = (window.__cg_keys || []).find(x => x.key === key);
+function copyConnect(idx) {
+  const k = (window.__cg_keys || [])[idx];
   if (!k || !k.connect) { alert("未找到该 Key 的配置信息"); return; }
   const c = k.connect;
   const secret = c.pass_token_secret

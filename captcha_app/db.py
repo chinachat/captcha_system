@@ -8,6 +8,7 @@ autocommit 语义两端一致（SQLite isolation_level=None / psycopg autocommit
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 
 from . import config
 
@@ -106,6 +107,22 @@ class _Conn:
         if backend() == "sqlite":
             self._c.rollback()
 
+    @contextmanager
+    def transaction(self):
+        """SQLite 用 BEGIN IMMEDIATE 串行化写事务；PostgreSQL 用服务端事务。"""
+        if backend() == "sqlite":
+            self._c.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except Exception:
+                self._c.rollback()
+                raise
+            else:
+                self._c.commit()
+        else:
+            with self._c.transaction():
+                yield
+
     def close(self):
         self._c.close()
 
@@ -173,12 +190,18 @@ CREATE TABLE IF NOT EXISTS users (
     group_id      INTEGER,
     enabled       INTEGER DEFAULT 1,
     totp_secret   TEXT,
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at    REAL NOT NULL,
     FOREIGN KEY (group_id) REFERENCES user_groups(id)
 );
 CREATE TABLE IF NOT EXISTS captcha_passes (
     jti         TEXT PRIMARY KEY,
-    created_at  REAL NOT NULL
+    created_at  REAL NOT NULL,
+    expires_at  REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti         TEXT PRIMARY KEY,
+    expires_at  REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key         TEXT PRIMARY KEY,
@@ -187,7 +210,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE INDEX IF NOT EXISTS idx_tokens_expires ON captcha_tokens(expires_at);
 CREATE INDEX IF NOT EXISTS idx_logs_created ON captcha_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_logs_type ON captcha_logs(type);
-CREATE INDEX IF NOT EXISTS idx_logs_api_key ON captcha_logs(api_key);
+CREATE INDEX IF NOT EXISTS idx_revoked_expires ON revoked_tokens(expires_at);
 """
 
 _SCHEMA_POSTGRES = """
@@ -234,12 +257,18 @@ CREATE TABLE IF NOT EXISTS users (
     group_id      INTEGER,
     enabled       SMALLINT DEFAULT 1,
     totp_secret   TEXT,
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at    DOUBLE PRECISION NOT NULL,
     FOREIGN KEY (group_id) REFERENCES user_groups(id)
 );
 CREATE TABLE IF NOT EXISTS captcha_passes (
     jti         TEXT PRIMARY KEY,
-    created_at  DOUBLE PRECISION NOT NULL
+    created_at  DOUBLE PRECISION NOT NULL,
+    expires_at  DOUBLE PRECISION NOT NULL
+);
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti         TEXT PRIMARY KEY,
+    expires_at  DOUBLE PRECISION NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key         TEXT PRIMARY KEY,
@@ -248,7 +277,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE INDEX IF NOT EXISTS idx_tokens_expires ON captcha_tokens(expires_at);
 CREATE INDEX IF NOT EXISTS idx_logs_created ON captcha_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_logs_type ON captcha_logs(type);
-CREATE INDEX IF NOT EXISTS idx_logs_api_key ON captcha_logs(api_key);
+CREATE INDEX IF NOT EXISTS idx_revoked_expires ON revoked_tokens(expires_at);
 """
 
 
@@ -266,14 +295,26 @@ def init_db():
         user_cols = _table_columns(conn, "users")
         if "totp_secret" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT")
+        if "token_version" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0")
+        pass_cols = _table_columns(conn, "captcha_passes")
+        if "expires_at" not in pass_cols:
+            col_type = "DOUBLE PRECISION" if backend() == "postgres" else "REAL"
+            conn.execute(f"ALTER TABLE captcha_passes ADD COLUMN expires_at {col_type} NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_api_key ON captcha_logs(api_key)")
         row = conn.execute("SELECT COUNT(*) AS c FROM api_keys WHERE key = ?",
                            (config.DEFAULT_API_KEY,)).fetchone()
         if row and row["c"] == 0:
             conn.execute(
                 "INSERT INTO api_keys (key, name, owner, created_at, enabled, note) "
-                "VALUES (?, ?, 'admin', ?, 1, ?)",
-                (config.DEFAULT_API_KEY, "默认演示 Key", time.time(), "系统自动创建")
+                "VALUES (?, ?, ?, ?, 1, ?)",
+                (config.DEFAULT_API_KEY, "默认演示 Key", config.ADMIN_USER, time.time(), "系统自动创建")
+            )
+        else:
+            # 修正旧库把内置管理员硬编码为 admin 的归属；自定义 ADMIN_USER 也能看到默认 Key
+            conn.execute(
+                "UPDATE api_keys SET owner = ? WHERE key = ? AND owner = 'admin'",
+                (config.ADMIN_USER, config.DEFAULT_API_KEY),
             )
     finally:
         conn.close()

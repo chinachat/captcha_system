@@ -4,6 +4,7 @@ from .db import get_db
 from . import totp
 
 _ADMIN_TOTP_KEY = "admin_totp_secret"
+_ADMIN_SESSION_VERSION_KEY = "admin_session_version"
 
 
 def _is_admin_account(username: str) -> bool:
@@ -22,9 +23,18 @@ def get_secret(account: str) -> str:
 def set_secret(account: str, secret: str):
     if _is_admin_account(account):
         settings_store.set_setting(_ADMIN_TOTP_KEY, secret)
+        try:
+            ver = int(settings_store.get_setting(_ADMIN_SESSION_VERSION_KEY, "0") or 0)
+        except ValueError:
+            ver = 0
+        # 启用/关闭/重绑 2FA 后吊销此前签发的管理员会话
+        settings_store.set_setting(_ADMIN_SESSION_VERSION_KEY, str(ver + 1))
         return
     conn = get_db()
-    conn.execute("UPDATE users SET totp_secret = ? WHERE username = ?", (secret, account))
+    conn.execute(
+        "UPDATE users SET totp_secret = ?, token_version = token_version + 1 WHERE username = ?",
+        (secret, account),
+    )
     conn.commit()
 
 
@@ -42,3 +52,18 @@ def verify(account: str, code: str) -> bool:
     if not secret:
         return False
     return totp.verify_code(secret, code)
+
+
+def session_version(account: str):
+    """当前账号的会话版本；普通用户不存在或已禁用时返回 None。"""
+    if _is_admin_account(account):
+        try:
+            return int(settings_store.get_setting(_ADMIN_SESSION_VERSION_KEY, "0") or 0)
+        except ValueError:
+            return 0
+    row = get_db().execute(
+        "SELECT token_version, enabled FROM users WHERE username = ?", (account,)
+    ).fetchone()
+    if not row or not row["enabled"]:
+        return None
+    return int(row["token_version"] or 0)

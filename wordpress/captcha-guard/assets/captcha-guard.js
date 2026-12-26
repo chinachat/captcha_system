@@ -39,10 +39,6 @@
     s.async = true;
     s.onload = function () { callback(); };
     s.onerror = function () {
-      if (cfg.bypassWhenUnavailable) {
-        callback();
-        return;
-      }
       fail('验证码服务不可用，请稍后重试');
     };
     document.head.appendChild(s);
@@ -80,9 +76,6 @@
   // 点击通道通过验证后即将触发的默认 submit：放行一次，避免二次弹验证码
   var pendingSubmitForm = null;
 
-  // 验证码 token 共享缓存（表单通道与请求通道共用，避免重复弹验证码）
-  var cachedToken = null;
-  var cachedTokenAt = 0;
   var verifyQueue = null;
 
   function markVerified(form) {
@@ -99,10 +92,6 @@
   function runVerification(form, done) {
     sdkReady(function () {
       if (!window.CaptchaSDK) {
-        if (cfg.bypassWhenUnavailable) {
-          done();
-          return;
-        }
         fail('验证码服务不可用，请稍后重试');
         return;
       }
@@ -112,9 +101,6 @@
         baseUrl: cfg.baseUrl
       }).then(function (passToken) {
         ensureTokenField(form).value = passToken;
-        // 共享缓存：后续的 Ajax 评论请求直接复用，避免二次弹验证码
-        cachedToken = passToken;
-        cachedTokenAt = Date.now();
         done();
       }).catch(function (err) {
         fail(err && err.message);
@@ -183,8 +169,6 @@
   // ===== 通道三：请求级拦截（终极兜底）=====
   // 不依赖表单事件/序列化/按钮结构：包装 XHR 与 fetch，
   // 拦截发往 admin-ajax.php 的评论提交请求，先完成验证码再附加 cg_pass_token 发送。
-  var TOKEN_CACHE_MS = 8000; // 缓存 token 最多 8 秒（pass_token 默认 60s 有效，防残留复用）
-
   function bodyText(body) {
     // 统一提取请求体文本（string / URLSearchParams / FormData）
     var parts = [];
@@ -233,13 +217,6 @@
   }
 
   function ensureCaptchaToken(callback) {
-    if (cachedToken && (Date.now() - cachedTokenAt) < TOKEN_CACHE_MS) {
-      var t = cachedToken;
-      cachedToken = null;
-      callback(t);
-      return;
-    }
-    cachedToken = null;
     if (verifyQueue) {
       verifyQueue.push(callback);
       return;
@@ -268,9 +245,8 @@
         (q || []).forEach(function (cb) { cb(null); });
         return;
       }
-      // pass_token 是服务端一次性消费（jti）的凭证：同一 token 只能被一个请求使用。
-      // 队首请求消费该 token；其余排队请求各自重新完成一次验证（串行弹出，避免重复弹窗并发）。
-      // 同时不再写入 cachedToken，防止同一提交重试/后续请求复用已消费的 token 导致 403。
+      // pass_token 是一次性凭证：队首请求消费当前 token，其余排队请求各自重新验证，
+      // 避免同一提交重试或后续请求复用已消费 token 导致 403。
       var first = q && q.length ? q.shift() : null;
       if (first) first(token);
       (q || []).forEach(function (cb) { ensureCaptchaToken(cb); });

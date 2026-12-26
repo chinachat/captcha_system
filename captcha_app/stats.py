@@ -48,8 +48,14 @@ def get_stats(owner=None):
 
     # 近 24 小时按小时聚合（单次 GROUP BY 查询）
     hour_cutoff = t - 24 * 3600
+    if backend() == "postgres":
+        hour_bucket = "FLOOR(created_at / 3600)::BIGINT"
+        day_bucket = "FLOOR(created_at / 86400)::BIGINT"
+    else:
+        hour_bucket = "CAST(created_at / 3600 AS INTEGER)"
+        day_bucket = "CAST(created_at / 86400 AS INTEGER)"
     hour_rows = conn.execute(f"""
-        SELECT CAST(created_at / 3600 AS INTEGER) AS bucket,
+        SELECT {hour_bucket} AS bucket,
                COUNT(*) AS c, COALESCE(SUM(success), 0) AS s
         FROM captcha_logs l
         {owner_cond + ' AND' if owner_cond else 'WHERE'} created_at >= ?
@@ -77,7 +83,7 @@ def get_stats(owner=None):
     # 近 7 天按天（单次 GROUP BY 查询）
     day_cutoff = t - 7 * 86400
     day_rows = conn.execute(f"""
-        SELECT CAST(created_at / 86400 AS INTEGER) AS bucket,
+        SELECT {day_bucket} AS bucket,
                COUNT(*) AS c, COALESCE(SUM(success), 0) AS s
         FROM captcha_logs l
         {owner_cond + ' AND' if owner_cond else 'WHERE'} created_at >= ?
